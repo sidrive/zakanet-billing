@@ -1,8 +1,9 @@
 <script setup>
-import { watch } from "vue"
+import { ref, computed, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
-import { PhHouse, PhPackage, PhTrendDown, PhTrendUp, PhBuildings, PhUsers, PhWallet, PhChartBar, PhGift, PhReceipt } from "@phosphor-icons/vue"
+import { PhHouse, PhPackage, PhTrendDown, PhTrendUp, PhBuildings, PhUsers, PhWallet, PhChartBar, PhGift, PhReceipt, PhDotsThreeOutline } from "@phosphor-icons/vue"
 import Toast from "@/components/Toast.vue"
+import SheetModal from "@/components/SheetModal.vue"
 import { useAuth } from "@/composables/useAuth"
 
 const route = useRoute()
@@ -22,6 +23,27 @@ const navItems = [
   { to: "/promo", icon: PhGift, label: "Promo Bulanan", bnavLabel: "Promo" },
 ]
 
+// Bottom-nav mobile cuma muat 4 menu yang paling sering dipakai supaya ikon &
+// label tidak mengecil/berdesakan -- sisanya dibuka lewat tombol "Lainnya".
+// Sudah 9+ menu sekarang (terus bertambah seiring modul baru), jadi tidak lagi
+// realistis ditampilkan semua sekaligus di layar sempit.
+const MOBILE_PRIMARY_PATHS = ["/", "/customers", "/payments", "/reports"]
+
+const primaryMobileItems = computed(() =>
+  navItems.filter(i => MOBILE_PRIMARY_PATHS.includes(i.to))
+)
+
+const moreMobileItems = computed(() =>
+  navItems.filter(i => i.mobile !== false && !MOBILE_PRIMARY_PATHS.includes(i.to))
+)
+
+const isMoreOpen = ref(false)
+const isMoreActive = computed(() => moreMobileItems.value.some(i => i.to === route.path))
+
+function closeMore() {
+  isMoreOpen.value = false
+}
+
 // Kalau sesi berakhir (logout di tab lain / token habis) saat sedang di
 // halaman non-publik, langsung lempar ke /login tanpa nunggu navigasi berikutnya.
 watch(() => state.user, (user) => {
@@ -29,6 +51,8 @@ watch(() => state.user, (user) => {
     router.replace("/login")
   }
 })
+
+watch(() => route.fullPath, closeMore)
 
 async function handleLogout() {
   await logout()
@@ -78,12 +102,36 @@ async function handleLogout() {
       </section>
 
       <nav class="bottom-nav">
-        <router-link v-for="item in navItems.filter(i => i.mobile !== false)" :key="item.to" :to="item.to" class="bnav-item">
+        <router-link v-for="item in primaryMobileItems" :key="item.to" :to="item.to" class="bnav-item">
           <component :is="item.icon" size="20" weight="bold" class="bnav-icon" />
           <span class="bnav-label">{{ item.bnavLabel }}</span>
         </router-link>
+        <button
+          type="button"
+          class="bnav-item bnav-item--button"
+          :class="{ 'router-link-active': isMoreActive }"
+          @click="isMoreOpen = true"
+        >
+          <PhDotsThreeOutline size="20" weight="bold" class="bnav-icon" />
+          <span class="bnav-label">Lainnya</span>
+        </button>
       </nav>
     </main>
+
+    <SheetModal v-model="isMoreOpen" title="Menu Lainnya">
+      <div class="more-menu-list">
+        <router-link
+          v-for="item in moreMobileItems"
+          :key="item.to"
+          :to="item.to"
+          class="more-menu-item"
+          @click="closeMore"
+        >
+          <component :is="item.icon" size="20" weight="bold" />
+          <span>{{ item.label }}</span>
+        </router-link>
+      </div>
+    </SheetModal>
 
     <Toast />
   </div>
@@ -139,4 +187,39 @@ async function handleLogout() {
 }
 
 .btn-logout:hover { border-color: var(--color-red); color: var(--color-red); }
+
+/* Tombol "Lainnya" di bottom-nav -- reset style <button> global supaya
+   tampilannya identik dengan .bnav-item (yang aslinya router-link). */
+.bnav-item--button {
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+  font: inherit;
+}
+
+.more-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.more-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 12px;
+  border-radius: var(--radius-card);
+  color: var(--color-text-primary);
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 600;
+  transition: var(--transition-card);
+}
+
+.more-menu-item:hover,
+.more-menu-item.router-link-active {
+  background: var(--color-green-tint);
+  color: var(--color-green);
+}
 </style>
