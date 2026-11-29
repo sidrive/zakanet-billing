@@ -58,6 +58,12 @@ const formatDate = (ts) => {
   return d.toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" })
 }
 
+const printedAtLabel = computed(() => {
+  return new Date().toLocaleString("id-ID", {
+    day: "2-digit", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit"
+  })
+})
+
 // ── Period dropdown ────────────────────────────────────────
 const periodOptions = computed(() => {
   const options = []
@@ -337,6 +343,8 @@ function printSettlement() {
               <span class="grand-value">{{ formatRupiah(reportData.summary.grandTotalIspObligation) }}</span>
             </div>
           </div>
+
+          <p class="settlement-printed-at">Dicetak pada {{ printedAtLabel }}</p>
         </div>
       </div>
 
@@ -617,6 +625,13 @@ function printSettlement() {
   gap: 10px;
 }
 
+.settlement-printed-at {
+  margin-top: 16px;
+  font-size: 11px;
+  color: var(--color-text-secondary);
+  text-align: right;
+}
+
 .footer-summary-row {
   display: flex;
   justify-content: space-between;
@@ -631,26 +646,9 @@ function printSettlement() {
   color: #dc2626;
 }
 
-/* Print CSS */
-@media print {
-  body * {
-    visibility: hidden;
-  }
-  .print-area, .print-area * {
-    visibility: visible;
-  }
-  .print-area {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
-    margin: 0;
-    padding: 20px !important;
-    border: none !important;
-    box-shadow: none !important;
-    background: #ffffff !important;
-  }
-}
+/* Aturan @media print dipindah ke src/assets/style/base.css (global) -- CSS
+   scoped di sini tidak bisa menyembunyikan sidebar/topbar/bottom-nav karena
+   itu dirender di App.vue, luar jangkauan style scoped milik view ini. */
 
 /* Common */
 .section-label { font-size: 16px; font-weight: 700; color: var(--color-text-primary); margin-bottom: 16px; }
