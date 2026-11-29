@@ -220,3 +220,52 @@ button {
 .section-header { margin-bottom: 24px; }
 .section-title { font-size: 24px; font-weight: 800; color: var(--text-main); }
 .section-subtitle { font-size: 14px; color: var(--text-muted); }
+
+/* ========================================
+  9. PRINT / EXPORT PDF
+  Global (bukan scoped per-view) karena sidebar/topbar/bottom-nav dirender
+  di App.vue -- CSS <style scoped> milik view (mis. Reports.vue) tidak bisa
+  menjangkau elemen di luar template-nya sendiri, jadi aturan print harus
+  satu tempat di sini supaya benar-benar menyembunyikan chrome aplikasi,
+  bukan cuma konten view yang sedang aktif.
+  ======================================== */
+@media print {
+  @page {
+    margin: 1.5cm;
+  }
+
+  .sidebar, .topbar, .bottom-nav, .toast {
+    display: none !important;
+  }
+
+  body { background: #ffffff !important; }
+  .main { overflow: visible !important; }
+  .content { padding: 0 !important; overflow: visible !important; }
+
+  /* Sembunyikan semua konten halaman, lalu tampilkan ulang khusus elemen
+     yang ditandai .print-area (dipakai halaman Laporan untuk nota cetak) --
+     elemen lain yang ditandai .no-print ikut disembunyikan secara eksplisit. */
+  body * {
+    visibility: hidden;
+  }
+
+  .print-area, .print-area * {
+    visibility: visible !important;
+  }
+
+  .print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    margin: 0;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+}
