@@ -38,7 +38,8 @@ const filterOptions = [
   { key: "inactive", label: "Nonaktif" },
 ]
 
-const filterProduct = ref("")
+// ?product=<id> dipakai tombol "Lihat pelanggan" di halaman Produk
+const filterProduct = ref(typeof route.query.product === "string" ? route.query.product : "")
 const sortBy = ref("name")
 
 // ── Status tagihan (tunggakan & status bulan berjalan) ─────
