@@ -1,19 +1,16 @@
 <script setup>
-import { computed, onMounted, ref } from "vue"
-import {
-  PhArrowLeft,
-  PhCaretRight,
-  PhClockCounterClockwise,
-  PhCloudCheck,
-  PhHandCoins,
-  PhUsers,
-  PhWarningCircle
-} from "@phosphor-icons/vue"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { useRoute } from "vue-router"
+import { PhCaretRight, PhDownloadSimple, PhWarningCircle, PhX, PhWallet } from "@phosphor-icons/vue"
 import SearchInput from "@/components/SearchInput.vue"
 import FilterChips from "@/components/FilterChips.vue"
 import StatusBadge from "@/components/StatusBadge.vue"
+import SheetModal from "@/components/SheetModal.vue"
 import { useCustomerPayments } from "@/composables/useCustomerPayments"
-import { formatMonthId } from "@/utils/date"
+import { formatMonthId, toMonthKey } from "@/utils/date"
+import { downloadCsv } from "@/utils/csv"
+
+const route = useRoute()
 
 const {
   loading,
@@ -30,21 +27,20 @@ const {
 
 const search = ref("")
 const statusFilter = ref("all") // all | active | inactive
-const historyFilter = ref("paid") // paid | outstanding | all
+const sortBy = ref("name")       // name | paid | debt | last
+const historyFilter = ref("all") // all | paid | outstanding
 
-const statusOptions = [
-  { key: "all", label: "Semua" },
-  { key: "active", label: "Aktif" },
-  { key: "inactive", label: "Nonaktif" }
-]
+const statusOptions = computed(() => [
+  { key: "all", label: `Semua ${customers.value.length}` },
+  { key: "active", label: `Aktif ${overview.value.active}` },
+  { key: "inactive", label: `Nonaktif ${overview.value.total - overview.value.active}` }
+])
 
 const historyOptions = [
-  { key: "paid", label: "Sudah Dibayar" },
-  { key: "outstanding", label: "Belum Lunas" },
-  { key: "all", label: "Semua Tagihan" }
+  { key: "all", label: "Semua" },
+  { key: "paid", label: "Sudah dibayar" },
+  { key: "outstanding", label: "Belum lunas" }
 ]
-
-onMounted(loadCustomers)
 
 // ── Formatter ────────────────────────────────────────────────
 const formatRupiah = (val) => "Rp " + new Intl.NumberFormat("id-ID").format(Math.round(val || 0))
@@ -56,55 +52,8 @@ const formatDate = (value) => {
   return d.toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" })
 }
 
-// ── Landing: ringkasan & daftar pelanggan ────────────────────
-const overview = computed(() => {
-  const list = customers.value
-  return {
-    total: list.length,
-    active: list.filter(c => c.isActive).length,
-    paidCustomers: list.filter(c => c.totalPaid > 0).length,
-    totalPaid: list.reduce((sum, c) => sum + c.totalPaid, 0)
-  }
-})
-
-const filteredCustomers = computed(() => {
-  const keyword = search.value.toLowerCase().trim()
-
-  return customers.value.filter(c => {
-    const matchKeyword =
-      !keyword ||
-      c.name.toLowerCase().includes(keyword) ||
-      c.productName.toLowerCase().includes(keyword) ||
-      (c.phone || "").includes(keyword)
-
-    const matchStatus =
-      statusFilter.value === "all" ||
-      (statusFilter.value === "active" ? c.isActive : !c.isActive)
-
-    return matchKeyword && matchStatus
-  })
-})
-
-// ── Detail: riwayat pembayaran ───────────────────────────────
-const filteredHistory = computed(() => {
-  const rows = historyRows.value
-
-  if (historyFilter.value === "paid") return rows.filter(r => r.hasPayment)
-  if (historyFilter.value === "outstanding") return rows.filter(r => r.outstanding > 0)
-  return rows
-})
-
-const detailStats = computed(() => {
-  const totals = historyTotals.value
-  if (!totals) return []
-
-  return [
-    { label: "Lama Berlangganan", value: selectedCustomer.value?.durationLabel || "-" },
-    { label: "Total Tagihan", value: formatRupiah(totals.totalBilled) },
-    { label: "Total Dibayar", value: formatRupiah(totals.totalPaid), variant: "green" },
-    { label: "Tunggakan", value: formatRupiah(totals.outstanding), variant: totals.outstanding > 0 ? "red" : "" }
-  ]
-})
+const initials = (name = "") =>
+  name.split(" ").filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?"
 
 // Kalau `paid_at` tidak tersimpan, tetap tampilkan bulan tagihan terakhir
 // yang sudah dibayar -- jangan tampilkan "-" seolah tidak pernah bayar.
@@ -120,549 +69,440 @@ function paymentSource(row) {
   if (row.status === "partial") return "Bayar sebagian"
   return "-"
 }
+
+const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0)
+
+// ── Ringkasan ────────────────────────────────────────────────
+const overview = computed(() => {
+  const list = customers.value
+  const invoiceCount = list.reduce((s, c) => s + c.invoiceCount, 0)
+  const paidCount = list.reduce((s, c) => s + c.paidCount, 0)
+  return {
+    total: list.length,
+    active: list.filter(c => c.isActive).length,
+    paidCustomers: list.filter(c => c.totalPaid > 0).length,
+    totalPaid: list.reduce((s, c) => s + c.totalPaid, 0),
+    outstanding: list.reduce((s, c) => s + c.outstanding, 0),
+    debtors: list.filter(c => c.outstanding > 0).length,
+    invoiceCount,
+    paidCount,
+    paidRate: pct(paidCount, invoiceCount)
+  }
+})
+
+const lastPaidValue = (c) => (c.lastPaidAt ? new Date(c.lastPaidAt).getTime() : 0)
+
+const filteredCustomers = computed(() => {
+  const keyword = search.value.toLowerCase().trim()
+
+  const list = customers.value.filter(c => {
+    const matchKeyword =
+      !keyword ||
+      c.name.toLowerCase().includes(keyword) ||
+      c.productName.toLowerCase().includes(keyword) ||
+      (c.phone || "").includes(keyword)
+
+    const matchStatus =
+      statusFilter.value === "all" ||
+      (statusFilter.value === "active" ? c.isActive : !c.isActive)
+
+    return matchKeyword && matchStatus
+  })
+
+  const sorters = {
+    name: (a, b) => a.name.localeCompare(b.name, "id"),
+    paid: (a, b) => b.totalPaid - a.totalPaid,
+    debt: (a, b) => b.outstanding - a.outstanding,
+    last: (a, b) => lastPaidValue(a) - lastPaidValue(b)
+  }
+  return [...list].sort(sorters[sortBy.value] || sorters.name)
+})
+
+function exportSummary() {
+  const rows = filteredCustomers.value.map(c => [
+    c.name, c.productName, c.isActive ? "Aktif" : "Nonaktif", c.durationLabel,
+    c.paidCount, c.invoiceCount, c.totalBilled, c.totalPaid, c.outstanding, lastPaymentLabel(c)
+  ])
+  downloadCsv(
+    `riwayat-pembayaran-pelanggan-${toMonthKey()}`,
+    ["Pelanggan", "Paket", "Status", "Berlangganan", "Tagihan lunas", "Jumlah tagihan", "Total tagihan (Rp)", "Total dibayar (Rp)", "Tunggakan (Rp)", "Bayar terakhir"],
+    rows
+  )
+}
+
+// ── Detail ───────────────────────────────────────────────────
+const filteredHistory = computed(() => {
+  const rows = historyRows.value
+  if (historyFilter.value === "paid") return rows.filter(r => r.hasPayment)
+  if (historyFilter.value === "outstanding") return rows.filter(r => r.outstanding > 0)
+  return rows
+})
+
+// Jejak 12 tagihan terakhir (lama → baru) untuk strip visual
+const timeline = computed(() => historyRows.value.slice(0, 12).reverse())
+
+function selectCustomer(c) {
+  if (selectedCustomer.value?.id === c.id) return
+  historyFilter.value = "all"
+  openCustomer(c)
+}
+
+const STATUS_LABEL = { paid: "Lunas", partial: "Sebagian", unpaid: "Belum bayar" }
+
+function exportHistory() {
+  const c = selectedCustomer.value
+  if (!c) return
+  const rows = historyRows.value.map(r => [
+    r.month, r.amount, r.paidAmount, r.outstanding, STATUS_LABEL[r.status] || r.status, r.paidAt ? formatDate(r.paidAt) : "", paymentSource(r)
+  ])
+  const slug = c.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
+  downloadCsv(`riwayat-${slug}`, ["Bulan", "Tagihan (Rp)", "Dibayar (Rp)", "Sisa (Rp)", "Status", "Tanggal bayar", "Keterangan"], rows)
+}
+
+// ── Layout ───────────────────────────────────────────────────
+const wideQuery = window.matchMedia("(min-width: 1100px)")
+const isWide = ref(wideQuery.matches)
+const onWide = (e) => { isWide.value = e.matches }
+wideQuery.addEventListener("change", onWide)
+onBeforeUnmount(() => wideQuery.removeEventListener("change", onWide))
+
+// Deep link: /reports/customer-payments?customer=<id>
+watch(customers, (list) => {
+  const id = route.query.customer
+  if (typeof id !== "string" || selectedCustomer.value) return
+  const c = list.find(x => x.id === id)
+  if (c) selectCustomer(c)
+})
+
+onMounted(loadCustomers)
 </script>
 
 <template>
-  <div class="customer-payments">
-    <!-- ==================== LANDING: DAFTAR PELANGGAN ==================== -->
-    <template v-if="!selectedCustomer">
-      <div class="toolbar">
-        <SearchInput v-model="search" placeholder="Cari nama pelanggan, paket, atau no HP..." />
-      </div>
+  <div class="cp" :class="{ 'cp--detail': selectedCustomer && isWide }">
+    <div class="cp-main">
+      <div v-if="loading" class="card state"><div class="spinner"></div><p>Memuat data pelanggan…</p></div>
 
-      <div class="filter-wrapper">
-        <FilterChips :options="statusOptions" v-model="statusFilter" />
-      </div>
-
-      <div v-if="loading" class="card loading-card">
-        <div class="spinner"></div>
-        <p>Memuat data pelanggan...</p>
-      </div>
-
-      <div v-else-if="error" class="card error-card">
-        <PhWarningCircle size="20" weight="bold" />
+      <div v-else-if="error && !selectedCustomer" class="card state state--err">
+        <PhWarningCircle size="22" weight="bold" />
         <p>Gagal memuat laporan: {{ error }}</p>
+        <button type="button" class="btn-outline" @click="loadCustomers">Coba lagi</button>
       </div>
 
       <template v-else>
-        <div class="summary-strip">
-          <div class="summary-item">
-            <PhUsers size="16" weight="bold" class="summary-icon" />
-            <div>
-              <span class="summary-label">Total Pelanggan</span>
-              <span class="summary-value">{{ overview.total }}</span>
-            </div>
+        <!-- KPI -->
+        <div class="kpis">
+          <div class="kpi">
+            <span class="kpi__label">Pelanggan</span>
+            <span class="kpi__value num">{{ overview.total }}</span>
+            <span class="kpi__sub">{{ overview.active }} aktif · {{ overview.paidCustomers }} pernah bayar</span>
           </div>
-          <div class="summary-item">
-            <PhCloudCheck size="16" weight="bold" class="summary-icon" />
-            <div>
-              <span class="summary-label">Pelanggan Aktif</span>
-              <span class="summary-value">{{ overview.active }}</span>
-            </div>
+          <div class="kpi kpi--dark">
+            <span class="kpi__label">Total diterima</span>
+            <span class="kpi__value kpi__value--green num">{{ formatRupiah(overview.totalPaid) }}</span>
+            <span class="kpi__sub">sepanjang riwayat tagihan</span>
           </div>
-          <div class="summary-item">
-            <PhHandCoins size="16" weight="bold" class="summary-icon" />
-            <div>
-              <span class="summary-label">Pernah Bayar</span>
-              <span class="summary-value">{{ overview.paidCustomers }}</span>
-            </div>
+          <div class="kpi">
+            <span class="kpi__label">Total tunggakan</span>
+            <span class="kpi__value num" :class="{ 'kpi__value--red': overview.outstanding > 0 }">{{ formatRupiah(overview.outstanding) }}</span>
+            <span class="kpi__sub">{{ overview.debtors }} pelanggan</span>
           </div>
-          <div class="summary-item summary-item--accent">
-            <div>
-              <span class="summary-label">Total Diterima</span>
-              <span class="summary-value">{{ formatRupiah(overview.totalPaid) }}</span>
-            </div>
+          <div class="kpi">
+            <span class="kpi__label">Tagihan lunas</span>
+            <span class="kpi__value num">{{ overview.paidRate }}%</span>
+            <span class="bar" aria-hidden="true"><span :style="{ width: overview.paidRate + '%' }"></span></span>
+            <span class="kpi__sub">{{ overview.paidCount }} dari {{ overview.invoiceCount }} tagihan</span>
           </div>
         </div>
 
-        <div class="customer-grid">
-          <button
-            v-for="c in filteredCustomers"
-            :key="c.id"
-            type="button"
-            class="customer-card"
-            @click="openCustomer(c)"
-          >
-            <div class="customer-card__top">
-              <div class="customer-card__avatar">{{ c.name.charAt(0).toUpperCase() }}</div>
-              <div class="customer-card__info">
-                <span class="customer-card__name">{{ c.name }}</span>
-                <span class="customer-card__meta">{{ c.productName }}</span>
-              </div>
-              <StatusBadge :variant="c.isActive ? 'active' : 'inactive'" />
-            </div>
-
-            <div class="customer-card__duration">
-              <PhClockCounterClockwise size="14" weight="bold" />
-              <span>Berlangganan {{ c.durationLabel }}</span>
-            </div>
-
-            <div class="customer-card__numbers">
-              <div class="num-block">
-                <span class="num-label">Total Dibayar</span>
-                <span class="num-value" :class="c.totalPaid > 0 ? 'num-value--green' : ''">{{ formatRupiah(c.totalPaid) }}</span>
-              </div>
-              <div class="num-block">
-                <span class="num-label">Tagihan Lunas</span>
-                <span class="num-value">{{ c.paidCount }}/{{ c.invoiceCount }}</span>
-              </div>
-            </div>
-
-            <div class="customer-card__footer">
-              <span class="footer-line">Gabung {{ formatDate(c.joinDate) }}</span>
-              <span class="footer-line">Bayar terakhir {{ lastPaymentLabel(c) }}</span>
-              <PhCaretRight size="13" weight="bold" class="customer-card__chevron" />
-            </div>
+        <!-- Toolbar -->
+        <div class="toolbar">
+          <SearchInput v-model="search" placeholder="Cari nama, paket, atau no HP…" class="toolbar__search" />
+          <select v-model="sortBy" class="toolbar__select" aria-label="Urutkan">
+            <option value="name">Urut nama A–Z</option>
+            <option value="paid">Total dibayar terbesar</option>
+            <option value="debt">Tunggakan terbesar</option>
+            <option value="last">Bayar terakhir paling lama</option>
+          </select>
+          <button type="button" class="btn-outline" :disabled="!filteredCustomers.length" @click="exportSummary">
+            <PhDownloadSimple size="16" weight="bold" /> Unduh Excel
           </button>
         </div>
+        <FilterChips :options="statusOptions" v-model="statusFilter" />
 
-        <p v-if="filteredCustomers.length === 0" class="empty-state">
-          Tidak ada pelanggan yang cocok dengan pencarian.
-        </p>
+        <!-- Tabel (desktop) -->
+        <div class="card card--flush">
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th scope="col">Pelanggan</th>
+                  <th scope="col" class="col-hide">Berlangganan</th>
+                  <th scope="col">Tagihan lunas</th>
+                  <th scope="col" class="t-right">Total dibayar</th>
+                  <th scope="col" class="t-right">Tunggakan</th>
+                  <th scope="col" class="col-hide">Bayar terakhir</th>
+                  <th scope="col" aria-label="Buka"></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="c in filteredCustomers"
+                  :key="c.id"
+                  tabindex="0"
+                  :class="{ 'is-selected': selectedCustomer?.id === c.id, 'is-inactive': !c.isActive }"
+                  @click="selectCustomer(c)"
+                  @keydown.enter="selectCustomer(c)"
+                >
+                  <td>
+                    <div class="who">
+                      <span class="avatar">{{ initials(c.name) }}</span>
+                      <span class="who__text">
+                        <span class="who__name">{{ c.name }}</span>
+                        <span class="who__sub">{{ c.productName }}<template v-if="!c.isActive"> · Nonaktif</template></span>
+                      </span>
+                    </div>
+                  </td>
+                  <td class="col-hide nowrap">{{ c.durationLabel }}</td>
+                  <td>
+                    <div class="ratio">
+                      <span class="num">{{ c.paidCount }}/{{ c.invoiceCount }}</span>
+                      <span class="bar bar--sm" aria-hidden="true"><span :style="{ width: pct(c.paidCount, c.invoiceCount) + '%' }"></span></span>
+                    </div>
+                  </td>
+                  <td class="t-right num nowrap">{{ formatRupiah(c.totalPaid) }}</td>
+                  <td class="t-right num nowrap" :class="c.outstanding > 0 ? 'txt-red' : 'txt-muted'">{{ c.outstanding > 0 ? formatRupiah(c.outstanding) : '–' }}</td>
+                  <td class="col-hide nowrap txt-muted">{{ lastPaymentLabel(c) }}</td>
+                  <td class="t-right"><PhCaretRight size="14" weight="bold" class="txt-muted" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Kartu (mobile) -->
+          <ul class="mlist">
+            <li v-for="c in filteredCustomers" :key="c.id">
+              <button type="button" class="mrow" @click="selectCustomer(c)">
+                <span class="avatar">{{ initials(c.name) }}</span>
+                <span class="mrow__main">
+                  <span class="who__name">{{ c.name }}</span>
+                  <span class="who__sub">{{ c.productName }} · lunas {{ c.paidCount }}/{{ c.invoiceCount }} · {{ lastPaymentLabel(c) }}</span>
+                </span>
+                <span class="mrow__amt">
+                  <span class="num">{{ formatRupiah(c.totalPaid) }}</span>
+                  <span v-if="c.outstanding > 0" class="txt-red num">−{{ formatRupiah(c.outstanding) }}</span>
+                </span>
+              </button>
+            </li>
+          </ul>
+
+          <p v-if="!filteredCustomers.length" class="state txt-muted">Tidak ada pelanggan yang cocok.</p>
+          <p v-else class="tbl-foot">Menampilkan {{ filteredCustomers.length }} dari {{ customers.length }} pelanggan</p>
+        </div>
       </template>
-    </template>
+    </div>
 
-    <!-- ==================== DETAIL: RIWAYAT PEMBAYARAN ==================== -->
-    <template v-else>
-      <button type="button" class="btn-back" @click="closeDetail">
-        <PhArrowLeft size="15" weight="bold" /> Kembali ke daftar pelanggan
-      </button>
-
-      <div class="card detail-header">
-        <div class="detail-header__main">
-          <div class="detail-avatar">{{ selectedCustomer.name.charAt(0).toUpperCase() }}</div>
-          <div class="detail-identity">
-            <h3 class="detail-name">{{ selectedCustomer.name }}</h3>
-            <p class="detail-meta">
-              {{ selectedCustomer.productName }}
-              <span v-if="selectedCustomer.phone"> · {{ selectedCustomer.phone }}</span>
-            </p>
-            <p class="detail-sub">
-              Bergabung {{ formatDate(selectedCustomer.joinDate) }} · berlangganan
-              <strong>{{ selectedCustomer.durationLabel }}</strong>
-            </p>
+    <!-- Detail: panel kanan (desktop) / sheet (layar kecil) -->
+    <component
+      :is="isWide ? 'aside' : SheetModal"
+      v-if="selectedCustomer"
+      v-bind="isWide ? { class: 'card cp-detail', 'aria-label': 'Riwayat pembayaran pelanggan' } : { modelValue: true, title: 'Riwayat pembayaran', 'onUpdate:modelValue': closeDetail }"
+    >
+      <div class="dt">
+        <div class="dt__head">
+          <span class="avatar avatar--lg">{{ initials(selectedCustomer.name) }}</span>
+          <div class="dt__id">
+            <div class="dt__name">{{ selectedCustomer.name }}</div>
+            <div class="dt__meta">{{ selectedCustomer.productName }} · gabung {{ formatDate(selectedCustomer.joinDate) }} · {{ selectedCustomer.durationLabel }}</div>
           </div>
           <StatusBadge :variant="selectedCustomer.isActive ? 'active' : 'inactive'" />
+          <button v-if="isWide" type="button" class="icon-btn" aria-label="Tutup detail" @click="closeDetail"><PhX size="16" /></button>
         </div>
 
-        <div v-if="detailStats.length" class="detail-stats">
-          <div v-for="stat in detailStats" :key="stat.label" class="detail-stat">
-            <span class="num-label">{{ stat.label }}</span>
-            <span class="num-value" :class="stat.variant === 'green' ? 'num-value--green' : stat.variant === 'red' ? 'num-value--red' : ''">
-              {{ stat.value }}
-            </span>
+        <div v-if="loadingHistory" class="state"><div class="spinner"></div><p>Memuat riwayat…</p></div>
+        <div v-else-if="error" class="state state--err"><PhWarningCircle size="20" weight="bold" /><p>Gagal memuat riwayat: {{ error }}</p></div>
+
+        <template v-else-if="historyTotals">
+          <div class="dt__stats">
+            <div><span>Total tagihan</span><b class="num">{{ formatRupiah(historyTotals.totalBilled) }}</b></div>
+            <div><span>Total dibayar</span><b class="num txt-green">{{ formatRupiah(historyTotals.totalPaid) }}</b></div>
+            <div><span>Tunggakan</span><b class="num" :class="{ 'txt-red': historyTotals.outstanding > 0 }">{{ formatRupiah(historyTotals.outstanding) }}</b></div>
+            <div><span>Tagihan lunas</span><b class="num">{{ historyTotals.paidCount }}/{{ historyTotals.invoiceCount }}</b></div>
           </div>
-        </div>
-      </div>
 
-      <div class="detail-toolbar">
-        <FilterChips :options="historyOptions" v-model="historyFilter" />
-        <span class="detail-count">{{ filteredHistory.length }} tagihan</span>
-      </div>
+          <div v-if="timeline.length" class="tl">
+            <div class="tl__head">
+              <span>Jejak {{ timeline.length }} tagihan terakhir</span>
+              <span class="tl__legend"><i class="paid"></i>Lunas <i class="partial"></i>Sebagian <i class="unpaid"></i>Belum</span>
+            </div>
+            <div class="tl__cells">
+              <span
+                v-for="r in timeline"
+                :key="r.id"
+                class="tl__cell"
+                :class="r.status"
+                :title="`${formatMonthId(r.month)}: ${formatRupiah(r.paidAmount)} / ${formatRupiah(r.amount)}`"
+              >{{ r.month.slice(5) }}</span>
+            </div>
+          </div>
 
-      <div v-if="loadingHistory" class="card loading-card">
-        <div class="spinner"></div>
-        <p>Memuat riwayat pembayaran...</p>
-      </div>
+          <div class="dt__actions">
+            <router-link
+              v-if="historyTotals.outstanding > 0 && selectedCustomer.isActive"
+              :to="{ path: '/payments', query: { customer: selectedCustomer.id } }"
+              class="btn-primary"
+            ><PhWallet size="16" weight="bold" /> Terima pembayaran</router-link>
+            <button type="button" class="btn-outline" :disabled="!historyRows.length" @click="exportHistory">
+              <PhDownloadSimple size="16" weight="bold" /> Unduh riwayat
+            </button>
+          </div>
 
-      <div v-else-if="error" class="card error-card">
-        <PhWarningCircle size="20" weight="bold" />
-        <p>Gagal memuat riwayat: {{ error }}</p>
-      </div>
+          <div class="dt__filter">
+            <FilterChips :options="historyOptions" v-model="historyFilter" />
+          </div>
 
-      <div v-else-if="filteredHistory.length === 0" class="card empty-card">
-        <p class="empty-state">
-          {{ historyRows.length === 0
-            ? "Pelanggan ini belum punya catatan tagihan."
-            : "Tidak ada tagihan pada filter ini." }}
-        </p>
+          <ul class="hist">
+            <li v-for="row in filteredHistory" :key="row.id" class="hist__row">
+              <div class="hist__top">
+                <b>{{ formatMonthId(row.month) }}</b>
+                <StatusBadge :variant="row.status" />
+              </div>
+              <div class="hist__nums">
+                <span>Tagihan <b class="num">{{ formatRupiah(row.amount) }}</b></span>
+                <span>Dibayar <b class="num txt-green">{{ formatRupiah(row.paidAmount) }}</b></span>
+                <span v-if="row.outstanding > 0">Sisa <b class="num txt-red">{{ formatRupiah(row.outstanding) }}</b></span>
+              </div>
+              <div v-if="row.hasPayment" class="hist__meta">{{ paymentSource(row) }}<template v-if="row.paidAt"> · {{ formatDate(row.paidAt) }}</template></div>
+            </li>
+          </ul>
+          <p v-if="!filteredHistory.length" class="state txt-muted">
+            {{ historyRows.length ? 'Tidak ada tagihan pada filter ini.' : 'Pelanggan ini belum punya catatan tagihan.' }}
+          </p>
+        </template>
       </div>
-
-      <div v-else class="table-wrapper">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Bulan Tagihan</th>
-              <th class="text-right">Tagihan</th>
-              <th class="text-right">Dibayar</th>
-              <th class="text-right">Sisa</th>
-              <th>Status</th>
-              <th>Tanggal Bayar</th>
-              <th>Keterangan</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in filteredHistory" :key="row.id">
-              <td class="cell-month">{{ formatMonthId(row.month) }}</td>
-              <td class="text-right">{{ formatRupiah(row.amount) }}</td>
-              <td class="text-right cell-paid">{{ formatRupiah(row.paidAmount) }}</td>
-              <td class="text-right" :class="row.outstanding > 0 ? 'cell-outstanding' : ''">
-                {{ formatRupiah(row.outstanding) }}
-              </td>
-              <td><StatusBadge :variant="row.status" /></td>
-              <td class="cell-date">{{ formatDate(row.paidAt) }}</td>
-              <td class="cell-source">{{ paymentSource(row) }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </template>
+    </component>
   </div>
 </template>
 
 <style scoped>
-.customer-payments {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+.num { font-variant-numeric: tabular-nums; }
+.t-right { text-align: right !important; }
+.nowrap { white-space: nowrap; }
+.txt-red { color: var(--color-red); }
+.txt-green { color: var(--color-green-hover); }
+.txt-muted { color: var(--color-text-secondary); }
+
+.cp { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; max-width: 1400px; }
+.cp--detail { grid-template-columns: minmax(0, 1fr) 400px; }
+.cp-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+.card { background: var(--color-card-bg); border: 1px solid var(--color-card-border); border-radius: var(--radius-card-lg); padding: 18px 20px; box-shadow: none; }
+.card--flush { padding: 0; overflow: hidden; }
+
+/* KPI */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.kpi { display: flex; flex-direction: column; gap: 4px; padding: 16px 18px; border-radius: var(--radius-card-lg); background: var(--color-card-bg); border: 1px solid var(--color-card-border); min-width: 0; }
+.kpi--dark { background: var(--color-dark-surface); border-color: var(--color-dark-surface); }
+.kpi__label { font-size: 13px; font-weight: 600; color: var(--color-text-secondary); }
+.kpi--dark .kpi__label, .kpi--dark .kpi__sub { color: var(--color-dark-surface-text); }
+.kpi__value { font-size: 22px; font-weight: 800; color: var(--color-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi__value--green { color: #6EE7B7; }
+.kpi__value--red { color: var(--color-red); }
+.kpi__sub { font-size: 12px; color: var(--color-text-secondary); }
+.bar { display: block; height: 6px; border-radius: 99px; background: var(--color-chip-bg); overflow: hidden; }
+.bar span { display: block; height: 100%; border-radius: 99px; background: var(--color-green); }
+.bar--sm { width: 64px; height: 5px; }
+
+/* Toolbar */
+.toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.toolbar__search { flex: 1; min-width: 220px; }
+.toolbar__select { width: auto; height: 40px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--color-card-border); background: var(--color-card-bg); font-family: inherit; font-size: 13px; font-weight: 600; color: var(--color-text-primary); }
+.btn-outline { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--color-card-border); background: var(--color-card-bg); color: var(--color-text-primary); font-size: 13px; font-weight: 700; white-space: nowrap; }
+.btn-outline:disabled { opacity: .45; cursor: not-allowed; }
+.btn-primary { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px; border-radius: 10px; background: var(--color-green); color: #FFFFFF; font-size: 13px; font-weight: 700; text-decoration: none; white-space: nowrap; }
+.btn-primary:hover { background: var(--color-green-hover); }
+.icon-btn { width: 32px; height: 32px; padding: 0; border-radius: 8px; border: 1px solid var(--color-card-border); background: var(--color-card-bg); color: var(--color-text-tertiary); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+
+/* Tabel */
+.tbl-wrap { overflow-x: auto; }
+.tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+.tbl th { text-align: left; font-size: 12px; font-weight: 600; color: var(--color-text-secondary); background: #FAFAFB; padding: 10px 16px; border-bottom: 1px solid var(--color-card-border); white-space: nowrap; }
+.tbl td { padding: 10px 16px; border-bottom: 1px solid var(--color-divider); vertical-align: middle; }
+.tbl tbody tr { cursor: pointer; transition: background .12s; }
+.tbl tbody tr:hover { background: var(--color-surface); }
+.tbl tbody tr:focus-visible { outline: 2px solid var(--color-green); outline-offset: -2px; }
+.tbl tbody tr.is-selected { background: var(--color-green-tint); }
+.tbl tbody tr.is-inactive .who__name { color: var(--color-text-secondary); }
+.tbl-foot { margin: 0; padding: 10px 16px; font-size: 12px; color: var(--color-text-secondary); border-top: 1px solid var(--color-divider); }
+
+.who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.who__text { display: flex; flex-direction: column; min-width: 0; }
+.who__name { font-weight: 700; color: var(--color-text-primary); white-space: nowrap; }
+.who__sub { white-space: nowrap; }
+.who__sub { font-size: 12px; color: var(--color-text-secondary); }
+.avatar { width: 36px; height: 36px; border-radius: 10px; background: var(--color-chip-bg); color: var(--color-text-tertiary); font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.avatar--lg { width: 44px; height: 44px; border-radius: 12px; background: var(--color-green-tint); color: var(--color-green-hover); font-size: 14px; }
+.ratio { display: flex; align-items: center; gap: 8px; }
+
+.mlist { display: none; list-style: none; margin: 0; padding: 0; }
+.mrow { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 14px; border-radius: 0; background: none; border-bottom: 1px solid var(--color-divider); text-align: left; font-weight: 400; }
+.mrow__main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mrow__main .who__sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mrow__amt { display: flex; flex-direction: column; align-items: flex-end; font-size: 13px; font-weight: 700; color: var(--color-text-primary); }
+.mrow__amt .txt-red { font-size: 12px; }
+
+/* Detail */
+.cp-detail { position: sticky; top: 0; max-height: calc(100vh - 68px - 48px); overflow-y: auto; padding: 18px; }
+.dt { display: flex; flex-direction: column; gap: 14px; }
+.dt__head { display: flex; align-items: flex-start; gap: 12px; }
+.dt__id { flex: 1; min-width: 0; }
+.dt__name { font-size: 17px; font-weight: 800; color: var(--color-text-primary); }
+.dt__meta { font-size: 12px; color: var(--color-text-secondary); }
+.dt__stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.dt__stats div { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 12px; background: var(--color-surface); }
+.dt__stats span { font-size: 12px; color: var(--color-text-secondary); }
+.dt__stats b { font-size: 15px; color: var(--color-text-primary); }
+.dt__stats b.txt-green { color: var(--color-green-hover); }
+.dt__stats b.txt-red { color: var(--color-red); }
+.dt__actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.dt__filter { overflow-x: auto; }
+
+.tl { display: flex; flex-direction: column; gap: 8px; }
+.tl__head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; font-weight: 600; color: var(--color-text-secondary); }
+.tl__legend { display: inline-flex; align-items: center; gap: 4px; font-weight: 500; }
+.tl__legend i { display: inline-block; width: 9px; height: 9px; border-radius: 3px; margin-left: 6px; }
+.tl__cells { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; }
+.tl__cell { height: 30px; border-radius: 6px; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; }
+.paid { background: var(--color-green); color: #FFFFFF; }
+.partial { background: var(--color-orange-tint); color: var(--color-orange-text); box-shadow: inset 0 0 0 1px var(--color-orange-icon); }
+.unpaid { background: var(--color-red-tint); color: var(--color-red); box-shadow: inset 0 0 0 1px var(--color-red); }
+
+.hist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-top: 1px solid var(--color-divider); }
+.hist__row { display: flex; flex-direction: column; gap: 4px; padding: 10px 2px; border-bottom: 1px solid var(--color-divider); }
+.hist__top { display: flex; justify-content: space-between; align-items: center; font-size: 14px; color: var(--color-text-primary); }
+.hist__nums { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--color-text-secondary); }
+.hist__nums b { color: var(--color-text-primary); }
+.hist__nums b.txt-green { color: var(--color-green-hover); }
+.hist__nums b.txt-red { color: var(--color-red); }
+.hist__meta { font-size: 12px; color: var(--color-text-secondary); }
+
+.state { padding: 32px 16px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; color: var(--color-text-secondary); font-size: 13px; margin: 0; }
+.state--err { color: var(--color-red); }
+.spinner { width: 28px; height: 28px; border-radius: 50%; border: 3px solid var(--color-card-border); border-top-color: var(--color-green); animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Panel detail terbuka: kolom sekunder disembunyikan, KPI 2 kolom */
+.cp--detail .col-hide { display: none; }
+@media (max-width: 1600px) {
+  .cp--detail .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-
-.toolbar {
-  display: flex;
-  gap: 10px;
-  align-items: center;
+@media (max-width: 1024px) {
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-
-.filter-wrapper { display: flex; }
-
-/* ── Kartu ringkasan atas ─────────────────────────────── */
-.summary-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.summary-item {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 14px 16px;
-  background: var(--color-card-bg);
-  border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-card);
-  min-width: 0;
-}
-
-.summary-item--accent {
-  background: var(--color-dark-surface);
-  border-color: var(--color-dark-surface);
-}
-
-.summary-item--accent .summary-label { color: var(--color-dark-surface-text); }
-.summary-item--accent .summary-value { color: #FFFFFF; }
-
-.summary-icon { color: var(--color-green); flex-shrink: 0; }
-
-.summary-item > div {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.summary-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--color-text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.summary-value {
-  font-size: 17px;
-  font-weight: 800;
-  color: var(--color-text-primary);
-  letter-spacing: -0.2px;
-}
-
-/* ── Grid pelanggan ───────────────────────────────────── */
-.customer-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 12px;
-}
-
-.customer-card {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  width: 100%;
-  padding: 16px;
-  text-align: left;
-  font-family: inherit;
-  background: var(--color-card-bg);
-  border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card-lg);
-  box-shadow: var(--shadow-card);
-  cursor: pointer;
-  transition: var(--transition-card-clickable);
-}
-
-.customer-card:hover {
-  border-color: var(--color-green-tint-border);
-  box-shadow: var(--shadow-md);
-  transform: translateY(-1px);
-}
-
-.customer-card__top {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.customer-card__avatar,
-.detail-avatar {
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--color-green-tint);
-  color: var(--color-green);
-  font-size: 15px;
-  font-weight: 800;
-}
-
-.customer-card__info {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.customer-card__name {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--color-text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.customer-card__meta {
-  font-size: 12px;
-  color: var(--color-text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.customer-card__duration {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  align-self: flex-start;
-  padding: 5px 12px;
-  border-radius: var(--radius-pill);
-  background: var(--color-surface);
-  color: var(--color-text-tertiary);
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.customer-card__numbers {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  padding: 10px 0;
-  border-top: 1px solid var(--color-divider);
-  border-bottom: 1px solid var(--color-divider);
-}
-
-.num-block {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.num-label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--color-text-secondary);
-}
-
-.num-value {
-  font-size: 14px;
-  font-weight: 800;
-  color: var(--color-text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.num-value--green { color: var(--color-green); }
-.num-value--red { color: var(--color-red); }
-
-.customer-card__footer {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  column-gap: 8px;
-  row-gap: 2px;
-  font-size: 11px;
-  color: var(--color-text-secondary);
-}
-
-.footer-line {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.customer-card__chevron {
-  grid-column: 2;
-  grid-row: 1 / span 2;
-  flex-shrink: 0;
-  color: var(--color-text-secondary);
-}
-
-/* ── Detail pelanggan ─────────────────────────────────── */
-.btn-back {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 14px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--color-card-border);
-  background: var(--color-card-bg);
-  color: var(--color-text-tertiary);
-  font-size: 12px;
-  font-weight: 700;
-  font-family: inherit;
-  cursor: pointer;
-  transition: var(--transition-card);
-}
-
-.btn-back:hover { border-color: var(--color-green); color: var(--color-green); }
-
-.detail-header {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.detail-header__main {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.detail-avatar { width: 44px; height: 44px; font-size: 17px; }
-
-.detail-identity { flex: 1; min-width: 0; }
-
-.detail-name {
-  font-size: 17px;
-  font-weight: 800;
-  color: var(--color-text-primary);
-  margin: 0 0 2px;
-}
-
-.detail-meta {
-  font-size: 13px;
-  color: var(--color-text-tertiary);
-  margin: 0 0 2px;
-}
-
-.detail-sub {
-  font-size: 12px;
-  color: var(--color-text-secondary);
-  margin: 0;
-}
-
-.detail-stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding-top: 14px;
-  border-top: 1px solid var(--color-divider);
-}
-
-.detail-stat {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.detail-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.detail-count {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--color-text-secondary);
-}
-
-/* ── Tabel riwayat ────────────────────────────────────── */
-.text-right { text-align: right; }
-
-.cell-month { font-weight: 700; color: var(--color-text-primary); white-space: nowrap; }
-.cell-paid { color: var(--color-green); font-weight: 700; }
-.cell-outstanding { color: var(--color-red); font-weight: 700; }
-.cell-date { color: var(--color-text-tertiary); white-space: nowrap; }
-.cell-source { color: var(--color-text-secondary); font-size: 13px; }
-
-/* ── State loading / error / kosong ───────────────────── */
-.loading-card,
-.error-card,
-.empty-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  padding: 40px 24px;
-  color: var(--color-text-secondary);
-  font-size: 13px;
-}
-
-.error-card { color: var(--color-red); }
-
-.spinner {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  border: 3px solid var(--color-divider-strong);
-  border-top-color: var(--color-green);
-  animation: cp-spin 0.8s linear infinite;
-}
-
-@keyframes cp-spin { to { transform: rotate(360deg); } }
-
-.empty-state {
-  text-align: center;
-  font-size: 13px;
-  color: var(--color-text-secondary);
-  padding: 16px 0;
-}
-
-/* ── Mobile ───────────────────────────────────────────── */
 @media (max-width: 768px) {
-  .summary-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .summary-value { font-size: 15px; }
-
-  .customer-grid { grid-template-columns: 1fr; }
-
-  .detail-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    row-gap: 12px;
-  }
-
-  .detail-header__main { align-items: flex-start; }
+  .tbl-wrap { display: none; }
+  .mlist { display: block; }
+  .kpi__value { font-size: 18px; }
+  .toolbar__search { flex-basis: 100%; }
+  .toolbar__select { flex: 1; }
 }
 </style>
