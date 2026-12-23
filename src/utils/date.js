@@ -27,3 +27,8 @@ export function shiftMonth(monthKey, delta) {
  const [y, m] = monthKey.split("-").map(Number)
  return toMonthKey(new Date(y, m - 1 + delta, 1))
 }
+
+// "YYYY-MM-DD" dari tanggal LOKAL (pengganti toISOString().slice(0, 10)).
+export function toDateKey(date = new Date()) {
+ return `${toMonthKey(date)}-${String(date.getDate()).padStart(2, "0")}`
+}

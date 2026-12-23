@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, onMounted } from "vue"
+import { toMonthKey } from "@/utils/date"
 import {
   getPromoSettings, updatePromoSettings,
   toggleAutoDraw, seedPromoHistory, drawWinners,
@@ -14,7 +15,7 @@ const currentWinners = ref([])
 const eligibleQueue  = ref([])
 const allWinners     = ref([])
 
-const currentMonth = new Date().toISOString().slice(0, 7)
+const currentMonth = toMonthKey()
 
 // ── Helpers ────────────────────────────────────────────────
 const formatRupiah = (val) =>
