@@ -14,3 +14,16 @@ export function formatMonthId(monthId) {
    year: "numeric"
  })
 }
+
+// "YYYY-MM" dari tanggal LOKAL. Jangan pakai toISOString().slice(0, 7):
+// itu UTC, jadi di WIB (UTC+7) tanggal 1 pukul 00.00–06.59 terbaca bulan
+// sebelumnya, dan new Date(y, m, 1) selalu jatuh ke bulan sebelumnya.
+export function toMonthKey(date = new Date()) {
+ return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`
+}
+
+// Geser "YYYY-MM" sebanyak `delta` bulan (negatif = mundur).
+export function shiftMonth(monthKey, delta) {
+ const [y, m] = monthKey.split("-").map(Number)
+ return toMonthKey(new Date(y, m - 1 + delta, 1))
+}

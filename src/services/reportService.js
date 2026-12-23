@@ -1,5 +1,6 @@
 import { collection, getDocs, query, where, orderBy, Timestamp } from "firebase/firestore"
 import { db } from "../firebase"
+import { toMonthKey } from "@/utils/date"
 
 function isIspShareExpense(d) {
   if (!d) return false
@@ -196,7 +197,7 @@ export async function getMonthlyTrend() {
   const now = new Date()
   for (let i = 11; i >= 0; i--) {
     const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
-    last12.push(d.toISOString().slice(0, 7))
+    last12.push(toMonthKey(d))
   }
 
   const snap = await getDocs(query(
