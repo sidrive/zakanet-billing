@@ -1,137 +1,267 @@
 <script setup>
-import { ref, computed } from "vue"
-import { PhMagnifyingGlass, PhX, PhWallet } from "@phosphor-icons/vue"
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from "vue"
+import { PhMagnifyingGlass, PhX, PhWallet, PhCheckCircle, PhArrowLeft, PhInfo } from "@phosphor-icons/vue"
 import { getCustomers } from "../services/customerService"
 import { getOpenInvoices, createPayment, ensureInvoiceThisMonth, applyAutoSubscribe } from "../services/paymentService"
 import { doc, updateDoc, getDoc } from "firebase/firestore"
 import { db } from "../firebase"
-import { currentMonth } from "../utils/date"
+import { currentMonth, formatMonthId } from "../utils/date"
+import { allocatePayment, totalOutstanding } from "../utils/paymentAllocation"
 import SheetModal from "@/components/SheetModal.vue"
 import StatusBadge from "@/components/StatusBadge.vue"
 import { useToast } from "@/composables/useToast"
 
 const { showToast } = useToast()
 
+const rp = (n) => "Rp " + Number(n || 0).toLocaleString("id-ID")
+
+// ── Daftar pelanggan ──────────────────────────────────────────────
 const customers = ref([])
-const selectedCustomer = ref(null)
-const unpaidInvoices = ref([])
-
-const payAmount = ref(0)
-const discountType = ref("nominal")
-const discountValue = ref(0)
-
-const discountAmount = computed(() => {
-  const val = Number(discountValue.value || 0)
-  if (val <= 0) return 0
-  if (discountType.value === "percent") {
-    const totalTagihan = unpaidInvoices.value.reduce((sum, inv) => sum + (inv.amount - inv.paid_amount), 0)
-    return Math.round(totalTagihan * val / 100)
-  }
-  return val
-})
-
-const preview = ref(null)
-const alreadyPaidThisMonth = ref(false)
-const saldoAmount = ref(0)
-const loading = ref(false)
-const saldoAwal = ref(0)
-const saldoDipakai = ref(0)
-const showConfirm = ref(false)
-
-const searchQuery = ref('');
+const customersLoading = ref(true)
+const searchQuery = ref("")
+const searchInput = ref(null)
 
 async function loadCustomers() {
-  customers.value = await getCustomers()
+  customersLoading.value = true
+  try {
+    customers.value = await getCustomers()
+  } finally {
+    customersLoading.value = false
+  }
 }
 loadCustomers()
 
+const LIST_LIMIT = 50
+
+const filteredCustomers = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  const list = q
+    ? customers.value.filter(c =>
+        c.name?.toLowerCase().includes(q) ||
+        String(c.phone || "").includes(q) ||
+        c.id.toString().includes(q)
+      )
+    : [...customers.value].sort((a, b) => (a.name || "").localeCompare(b.name || ""))
+  return list.slice(0, LIST_LIMIT)
+})
+
+const totalMatches = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  if (!q) return customers.value.length
+  return customers.value.filter(c =>
+    c.name?.toLowerCase().includes(q) || String(c.phone || "").includes(q) || c.id.toString().includes(q)
+  ).length
+})
+
+// Tekan "/" di mana saja untuk langsung ke kolom pencarian pelanggan.
+function onKeydown(e) {
+  if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return
+  const tag = (e.target?.tagName || "").toLowerCase()
+  if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) return
+  e.preventDefault()
+  if (selectedCustomer.value && window.matchMedia("(max-width: 1024px)").matches) clearSelectedCustomer()
+  nextTick(() => searchInput.value?.focus())
+}
+
+function onSearchEnter() {
+  if (filteredCustomers.value.length) selectCustomer(filteredCustomers.value[0])
+}
+
+onMounted(() => window.addEventListener("keydown", onKeydown))
+onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown))
+
+// ── Pelanggan terpilih ────────────────────────────────────────────
+const selectedCustomer = ref(null)
+const unpaidInvoices = ref([])
+const loading = ref(false)
+const saldoAwal = ref(0)
+const saldoDipakai = ref(0)
+const alreadyPaidThisMonth = ref(false)
+const lastResult = ref(null)
+
 async function selectCustomer(c) {
+  if (loading.value) return
   loading.value = true
+  lastResult.value = null
 
   selectedCustomer.value = c
-  preview.value = null
   payAmount.value = 0
   discountValue.value = 0
+  saldoAmount.value = 0
   unpaidInvoices.value = []
 
   saldoAwal.value = c.balance || 0
   saldoDipakai.value = 0
 
-  // 1️⃣ Pastikan invoice bulan ini ADA
-  await ensureInvoiceThisMonth(c)
+  try {
+    // 0️⃣ Ambil data terbaru dulu: halaman tidak lagi di-reload setelah
+    // transaksi, jadi objek dari daftar bisa saja basi (saldo lama). Saldo
+    // basi tidak boleh masuk ke applyAutoSubscribe karena fungsi itu
+    // menimpa field balance.
+    const snap = await getDoc(doc(db, "customers", c.id))
+    c = { id: snap.id, ...snap.data() }
+    selectedCustomer.value = c
+    saldoAwal.value = c.balance || 0
 
-  // 2️⃣ Ambil invoice terbuka (TERMASUK bulan ini)
-  const openInvoices = await getOpenInvoices(c.id)
+    // 1️⃣ Pastikan invoice bulan ini ADA
+    await ensureInvoiceThisMonth(c)
 
-  // 3️⃣ Auto subscribe PAKAI invoice ini
-  await applyAutoSubscribe(c, openInvoices)
+    // 2️⃣ Ambil invoice terbuka (TERMASUK bulan ini)
+    const openInvoices = await getOpenInvoices(c.id)
 
-  await refreshSelectedCustomer()
+    // 3️⃣ Auto subscribe PAKAI invoice ini
+    await applyAutoSubscribe(c, openInvoices)
 
-  saldoDipakai.value =
-    (saldoAwal.value || 0) -
-    (selectedCustomer.value.balance || 0)
+    await refreshSelectedCustomer()
 
-  // 4️⃣ Ambil ulang invoice SETELAH auto subscribe
-  unpaidInvoices.value = await getOpenInvoices(c.id)
+    saldoDipakai.value = (saldoAwal.value || 0) - (selectedCustomer.value.balance || 0)
 
-  // 5️⃣ Status bulan ini
-  alreadyPaidThisMonth.value = unpaidInvoices.value.every(
-    inv => inv.month !== currentMonth()
-  )
+    // 4️⃣ Ambil ulang invoice SETELAH auto subscribe
+    unpaidInvoices.value = await getOpenInvoices(c.id)
 
-  loading.value = false
+    // 5️⃣ Status bulan ini
+    alreadyPaidThisMonth.value = unpaidInvoices.value.every(inv => inv.month !== currentMonth())
+  } catch (err) {
+    console.error("Gagal memuat data pelanggan:", err)
+    showToast("Gagal memuat data pelanggan")
+    selectedCustomer.value = null
+  } finally {
+    loading.value = false
+  }
 }
 
 function clearSelectedCustomer() {
   selectedCustomer.value = null
-  searchQuery.value = ''
-  preview.value = null
+  lastResult.value = null
+  unpaidInvoices.value = []
+  payAmount.value = 0
+  discountValue.value = 0
+  saldoAmount.value = 0
+}
+
+async function refreshSelectedCustomer() {
+  const snap = await getDoc(doc(db, "customers", selectedCustomer.value.id))
+  selectedCustomer.value = { id: snap.id, ...snap.data() }
+}
+
+// Muat ulang tagihan & saldo setelah transaksi tanpa menjalankan ulang
+// auto-subscribe, supaya kartu pelanggan langsung menampilkan angka terbaru.
+async function refreshAfterTransaction() {
+  try {
+    await refreshSelectedCustomer()
+    unpaidInvoices.value = await getOpenInvoices(selectedCustomer.value.id)
+  } catch (err) {
+    // Transaksi sudah tersimpan; gagal refresh cukup dicatat, bukan dianggap gagal bayar.
+    console.error("Gagal memuat ulang data pelanggan:", err)
+  }
+  payAmount.value = 0
+  discountValue.value = 0
+  saldoAmount.value = 0
+}
+
+const outstanding = computed(() => totalOutstanding(unpaidInvoices.value))
+const currentBalance = computed(() => selectedCustomer.value?.balance || 0)
+
+// ── Input nominal ─────────────────────────────────────────────────
+const payAmount = ref(0)
+const discountType = ref("nominal")
+const discountValue = ref(0)
+const saldoAmount = ref(0)
+
+// Input nominal ditampilkan dengan pemisah ribuan, disimpan sebagai angka.
+function moneyModel(source) {
+  return computed({
+    get: () => (source.value ? Number(source.value).toLocaleString("id-ID") : ""),
+    set: (v) => { source.value = Number(String(v).replace(/\D/g, "")) || 0 }
+  })
+}
+const payAmountText = moneyModel(payAmount)
+const saldoAmountText = moneyModel(saldoAmount)
+
+const discountAmount = computed(() => {
+  const val = Number(discountValue.value || 0)
+  if (val <= 0) return 0
+  if (discountType.value === "percent") {
+    return Math.round(outstanding.value * val / 100)
+  }
+  return val
+})
+
+// Nominal cepat: kumulatif sisa tagihan per bulan (bulan terlama dulu),
+// sudah dikurangi diskon, plus "Lunasi semua".
+const quickAmounts = computed(() => {
+  const list = unpaidInvoices.value
+  if (!list.length) return []
+  const chips = []
+  let cumulative = 0
+  list.slice(0, 3).forEach((inv, i) => {
+    cumulative += inv.amount - (inv.paid_amount || 0)
+    if (i < list.length - 1) {
+      chips.push({ label: `${i + 1} bulan`, value: Math.max(cumulative - discountAmount.value, 0) })
+    }
+  })
+  chips.push({ label: "Lunasi semua", value: Math.max(outstanding.value - discountAmount.value, 0) })
+  return chips
+})
+
+const topupQuick = computed(() => {
+  const price = Number(selectedCustomer.value?.custom_price || 0)
+  const values = [50000, 100000, price, price * 2].filter((v, i, a) => v > 0 && a.indexOf(v) === i)
+  return values.map(v => ({ label: rp(v), value: v }))
+})
+
+// ── Pratinjau alokasi (live) ──────────────────────────────────────
+const allocation = computed(() =>
+  allocatePayment(unpaidInvoices.value, payAmount.value, discountAmount.value, currentBalance.value)
+)
+
+const canPay = computed(() => !loading.value && payAmount.value > 0 && unpaidInvoices.value.length > 0)
+const canTopup = computed(() => !loading.value && saldoAmount.value > 0)
+
+// ── Proses ────────────────────────────────────────────────────────
+const showConfirm = ref(false)
+const processing = ref(false)
+
+function openConfirm() {
+  if (alreadyPaidThisMonth.value ? !canTopup.value : !canPay.value) return
+  showConfirm.value = true
+}
+
+async function confirmProcess() {
+  if (processing.value) return
+  showConfirm.value = false
+  if (alreadyPaidThisMonth.value) await addSaldoOnly()
+  else await processPayment()
 }
 
 async function processPayment() {
-  if (loading.value) return
-  if (!preview.value) {
-    alert("Lakukan preview dulu")
-    return
-  }
+  if (!selectedCustomer.value || !canPay.value) return
+  processing.value = true
 
-  if (!selectedCustomer.value) return alert("Pilih pelanggan dulu")
-
-  loading.value = true
+  const plan = allocatePayment(unpaidInvoices.value, payAmount.value, discountAmount.value, currentBalance.value)
 
   try {
-    // Diskon dihitung sebagai "pembayaran tambahan" yang mengurangi tagihan
-    // tanpa perlu uang tunai dari pelanggan.
-    let sisa = Number(payAmount.value) + preview.value.discount
-
-    for (const inv of unpaidInvoices.value) {
-      const sisaInvoice = inv.amount - inv.paid_amount
-
-      if (sisa <= 0) break
-
-      if (sisa >= sisaInvoice) {
-        // lunasi invoice
+    for (const item of plan.items) {
+      if (item.pay <= 0) continue
+      const inv = item.invoice
+      if (item.status === "paid") {
         await updateDoc(doc(db, "invoices", inv.id), {
           paid_amount: inv.amount,
           status: "paid",
           paid_at: new Date()
         })
-        sisa -= sisaInvoice
       } else {
-        // partial
         await updateDoc(doc(db, "invoices", inv.id), {
-          paid_amount: inv.paid_amount + sisa,
+          paid_amount: (inv.paid_amount || 0) + item.pay,
           status: "partial"
         })
-        sisa = 0
       }
     }
 
     // sisa uang jadi saldo HANYA jika semua invoice lunas
-    if (sisa > 0) {
+    if (plan.toBalance > 0) {
       await updateDoc(doc(db, "customers", selectedCustomer.value.id), {
-        balance: (selectedCustomer.value.balance || 0) + sisa
+        balance: currentBalance.value + plan.toBalance
       })
     }
 
@@ -141,434 +271,582 @@ async function processPayment() {
       amount: Number(payAmount.value),
       discount_type: discountType.value,
       discount_value: Number(discountValue.value),
-      discount_amount: preview.value.discount,
+      discount_amount: discountAmount.value,
       note: "Pembayaran invoice (partial enabled)"
     })
 
+    lastResult.value = {
+      type: "payment",
+      name: selectedCustomer.value.name,
+      amount: Number(payAmount.value),
+      discount: discountAmount.value,
+      items: plan.items.filter(i => i.pay > 0).map(i => ({ month: i.invoice.month, pay: i.pay, status: i.status })),
+      leftDebt: plan.leftDebt,
+      finalBalance: plan.finalBalance
+    }
     showToast("Pembayaran berhasil diproses")
-    // Refresh halaman setelah toast sempat tampil
-    setTimeout(() => window.location.reload(), 2200)
+    await refreshAfterTransaction()
+    loadCustomers()
   } catch (err) {
     console.error("Gagal memproses pembayaran:", err)
-    alert("Gagal memproses pembayaran: " + (err.message || err))
-    loading.value = false
-  }
-}
-
-function simulatePayment() {
-  if (!selectedCustomer.value) {
-    alert("Pilih pelanggan dulu")
-    return
-  }
-
-  if (unpaidInvoices.value.length === 0) {
-    alert(
-      "Tidak ada tagihan yang perlu dibayar.\n" +
-      "Gunakan Tambah Saldo untuk menyimpan pembayaran."
-    )
-    preview.value = null
-    return
-  }
-
-  const discount = discountAmount.value
-  let sisa = Number(payAmount.value) + discount
-
-  const closed = []
-  const partial = []
-
-  for (const inv of unpaidInvoices.value) {
-    const sisaInvoice = inv.amount - inv.paid_amount
-
-    if (sisa <= 0) break
-
-    if (sisa >= sisaInvoice) {
-      closed.push(inv)
-      sisa -= sisaInvoice
-    } else {
-      partial.push({
-        ...inv,
-        will_pay: sisa
-      })
-      sisa = 0
-    }
-  }
-
-  preview.value = {
-    closed,
-    partial,
-    discount,
-    saldoAkhir:
-      unpaidInvoices.value.length === closed.length
-        ? (selectedCustomer.value.balance || 0) + sisa
-        : selectedCustomer.value.balance || 0
+    showToast("Gagal memproses pembayaran: " + (err.message || err))
+  } finally {
+    processing.value = false
   }
 }
 
 async function addSaldoOnly() {
-  if (!selectedCustomer.value || loading.value) return
-  loading.value = true
+  if (!selectedCustomer.value || !canTopup.value) return
+  processing.value = true
 
   try {
-    const custRef = doc(db, "customers", selectedCustomer.value.id)
-
-    await updateDoc(custRef, {
-      balance: (selectedCustomer.value.balance || 0) + Number(saldoAmount.value)
+    const amount = Number(saldoAmount.value)
+    await updateDoc(doc(db, "customers", selectedCustomer.value.id), {
+      balance: currentBalance.value + amount
     })
 
     await createPayment({
       customer_id: selectedCustomer.value.id,
-      amount: Number(saldoAmount.value),
+      amount,
       discount_type: null,
       discount_value: 0,
       discount_amount: 0,
       note: "Top up saldo"
     })
 
-    saldoAmount.value = 0
+    lastResult.value = {
+      type: "topup",
+      name: selectedCustomer.value.name,
+      amount,
+      finalBalance: currentBalance.value + amount
+    }
     showToast("Saldo berhasil ditambahkan")
-    setTimeout(() => window.location.reload(), 2200)
+    await refreshAfterTransaction()
+    loadCustomers()
   } catch (err) {
     console.error("Gagal menambah saldo:", err)
-    alert("Gagal menambah saldo: " + (err.message || err))
-    loading.value = false
+    showToast("Gagal menambah saldo: " + (err.message || err))
+  } finally {
+    processing.value = false
   }
 }
 
-function formatMonthId(monthId) {
-  if (!monthId) return "-"
-
-  const [year, month] = monthId.split("-")
-  const date = new Date(Number(year), Number(month) - 1)
-
-  return date.toLocaleDateString("id-ID", {
-    month: "long",
-    year: "numeric"
-  })
+function startNew() {
+  clearSelectedCustomer()
+  searchQuery.value = ""
+  nextTick(() => searchInput.value?.focus())
 }
 
-async function refreshSelectedCustomer() {
-  const snap = await getDoc(
-    doc(db, "customers", selectedCustomer.value.id)
-  )
-  selectedCustomer.value = {
-    id: snap.id,
-    ...snap.data()
-  }
+function initials(name = "") {
+  return name.split(" ").filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?"
 }
 
-function autoSubscribeUsedThisMonth() {
- return saldoDipakai.value > 0
-}
-
-function openConfirm() {
-  showConfirm.value = true
-}
-
-async function confirmProcess() {
-  if (loading.value) return
-  showConfirm.value = false
-  await processPayment()
-}
-
-const formatMonthLabel = (monthStr) => {
-  if (!monthStr) return ""
-
-  const [year, month] = monthStr.split("-")
-  const date = new Date(Number(year), Number(month) - 1)
-
-  return date.toLocaleString("id-ID", {
-    month: "long",
-    year: "numeric"
-  })
-}
-
-const tunggakanLabel = computed(() => {
-  if (!unpaidInvoices.value?.length) return ""
-
-  const months = unpaidInvoices.value
-    .map(inv => formatMonthLabel(inv.month))
-    .sort((a, b) => a.localeCompare(b))
-
-  return months.join(", ")
-})
-
-// Filter pelanggan berdasarkan input
-const hasSearchQuery = computed(() => searchQuery.value.trim().length > 0)
-
-const filteredCustomers = computed(() => {
-  if (!hasSearchQuery.value) return [];
-  const query = searchQuery.value.toLowerCase();
-  return customers.value.filter(c =>
-    c.name.toLowerCase().includes(query) ||
-    c.id.toString().includes(query)
-  );
-});
-
-const hasNoResults = computed(() => hasSearchQuery.value && filteredCustomers.value.length === 0)
+const confirmAmount = computed(() => alreadyPaidThisMonth.value ? saldoAmount.value : payAmount.value)
 </script>
 
 <template>
-  <div class="payment-page">
+  <div class="pay" :class="{ 'pay--selected': selectedCustomer }">
 
-    <!-- ── Pilih Pelanggan ── -->
-    <div v-if="!selectedCustomer" class="customer-picker">
-      <div class="customer-picker__hint">Pilih pelanggan untuk memproses pembayaran</div>
-      <div class="customer-picker__search">
-        <PhMagnifyingGlass size="15" class="customer-picker__search-icon" />
+    <!-- ── Kolom 1: pilih pelanggan ── -->
+    <section class="pay-picker card-surface" aria-label="Pilih pelanggan">
+      <label class="pay-search">
+        <PhMagnifyingGlass size="16" class="pay-search__icon" />
         <input
-          type="text"
+          ref="searchInput"
           v-model="searchQuery"
-          placeholder="Ketik nama pelanggan..."
-          class="customer-picker__input"
+          type="search"
+          placeholder="Cari nama atau no HP…"
+          aria-label="Cari pelanggan"
+          class="pay-search__input"
+          @keydown.enter.prevent="onSearchEnter"
         />
-        <button v-if="searchQuery" class="customer-picker__clear" @click="searchQuery = ''">
-          <PhX size="13" weight="bold" />
+        <button v-if="searchQuery" type="button" class="pay-search__clear" aria-label="Hapus pencarian" @click="searchQuery = ''">
+          <PhX size="12" weight="bold" />
         </button>
+      </label>
+
+      <div class="pay-picker__meta">
+        <span v-if="customersLoading">Memuat pelanggan…</span>
+        <span v-else-if="searchQuery">Hasil · {{ totalMatches }}</span>
+        <span v-else>Semua pelanggan · {{ totalMatches }}</span>
       </div>
 
-      <div class="candidate-list">
-        <p v-if="!hasSearchQuery" class="empty-state">Mulai ketik nama pelanggan untuk mencari</p>
-        <p v-else-if="hasNoResults" class="empty-state">Tidak ditemukan pelanggan yang cocok</p>
-        <div v-for="c in filteredCustomers" :key="c.id" class="candidate-row" @click="selectCustomer(c)">
-          <div class="candidate-row__avatar">{{ c.name.charAt(0) }}</div>
-          <div class="candidate-row__name">{{ c.name }}</div>
-        </div>
+      <div class="pay-picker__list">
+        <p v-if="!customersLoading && !filteredCustomers.length" class="pay-empty">Tidak ada pelanggan yang cocok</p>
+        <button
+          v-for="c in filteredCustomers"
+          :key="c.id"
+          type="button"
+          class="cust-row"
+          :class="{ 'cust-row--active': selectedCustomer?.id === c.id }"
+          @click="selectCustomer(c)"
+        >
+          <span class="cust-row__avatar">{{ initials(c.name) }}</span>
+          <span class="cust-row__text">
+            <span class="cust-row__name">{{ c.name }}</span>
+            <span class="cust-row__sub">{{ c.product_name || 'Tanpa paket' }}</span>
+          </span>
+          <StatusBadge v-if="c.is_active === false" variant="inactive" />
+          <span v-else-if="c.balance > 0" class="cust-row__balance num">{{ rp(c.balance) }}</span>
+        </button>
+        <p v-if="totalMatches > LIST_LIMIT" class="pay-picker__more">
+          {{ totalMatches - LIST_LIMIT }} lainnya — persempit pencarian
+        </p>
       </div>
-    </div>
 
-    <!-- ── Detail Pembayaran ── -->
-    <div v-else class="payment-detail">
-      <button class="btn-back" @click="clearSelectedCustomer">← Ganti pelanggan</button>
+      <p class="pay-picker__tip">Tekan <kbd>/</kbd> untuk mencari, <kbd>Enter</kbd> memilih hasil teratas.</p>
+    </section>
 
-      <div v-if="loading" class="card loading-card">
-        <div class="spinner"></div>
-        <p>Sedang menyiapkan data...</p>
+    <!-- ── Kolom 2: detail & input ── -->
+    <section class="pay-main">
+      <div v-if="!selectedCustomer" class="pay-placeholder card-surface">
+        <PhWallet size="28" weight="duotone" />
+        <p class="pay-placeholder__title">Pilih pelanggan untuk mulai</p>
+        <p class="pay-placeholder__text">Tunggakan, saldo, dan alokasi pembayaran akan tampil di sini.</p>
       </div>
 
       <template v-else>
-        <div class="summary-card">
-          <div class="summary-card__profile">
-            <div class="summary-card__avatar">{{ selectedCustomer.name.charAt(0) }}</div>
+        <button type="button" class="pay-back" @click="clearSelectedCustomer">
+          <PhArrowLeft size="14" weight="bold" /> Ganti pelanggan
+        </button>
+
+        <div class="cust-card card-surface">
+          <span class="cust-card__avatar">{{ initials(selectedCustomer.name) }}</span>
+          <div class="cust-card__info">
+            <div class="cust-card__name">{{ selectedCustomer.name }}</div>
+            <div class="cust-card__sub">
+              {{ selectedCustomer.product_name || 'Tanpa paket' }}
+              <template v-if="selectedCustomer.custom_price"> · {{ rp(selectedCustomer.custom_price) }}/bln</template>
+              <template v-if="selectedCustomer.address"> · {{ selectedCustomer.address }}</template>
+            </div>
+          </div>
+          <div class="cust-card__stats">
             <div>
-              <div class="summary-card__name">{{ selectedCustomer.name }}</div>
-              <div class="summary-card__product">{{ selectedCustomer.product_name || 'Tanpa paket' }}</div>
+              <div class="stat-label">Tunggakan</div>
+              <div class="stat-value num" :class="{ 'text-red': outstanding > 0 }">
+                <template v-if="loading">…</template>
+                <template v-else>{{ rp(outstanding) }}</template>
+              </div>
+              <div v-if="!loading && unpaidInvoices.length" class="stat-hint">{{ unpaidInvoices.length }} bulan</div>
+            </div>
+            <div>
+              <div class="stat-label">Saldo</div>
+              <div class="stat-value num">{{ loading ? '…' : rp(currentBalance) }}</div>
             </div>
           </div>
-          <div class="summary-card__stats">
-            <div class="summary-card__stat">
-              <div class="summary-card__stat-label">Saldo</div>
-              <div class="summary-card__stat-value">Rp {{ saldoAwal.toLocaleString('id-ID') }}</div>
+        </div>
+
+        <div v-if="loading" class="pay-loading card-surface">
+          <div class="spinner"></div>
+          <p>Menyiapkan tagihan…</p>
+        </div>
+
+        <template v-else-if="!lastResult">
+          <div v-if="saldoDipakai > 0" class="banner banner--info">
+            <PhInfo size="16" weight="bold" />
+            <span>Saldo {{ rp(saldoDipakai) }} otomatis dipakai untuk tagihan terbuka.</span>
+          </div>
+
+          <!-- Bayar tagihan -->
+          <div v-if="!alreadyPaidThisMonth" class="form-card card-surface">
+            <div class="field">
+              <label class="field__label" for="pay-amount">Nominal diterima</label>
+              <div class="amount-box">
+                <span class="amount-box__prefix">Rp</span>
+                <input
+                  id="pay-amount"
+                  v-model="payAmountText"
+                  inputmode="numeric"
+                  autocomplete="off"
+                  placeholder="0"
+                  class="amount-box__input num"
+                  @keydown.enter.prevent="openConfirm"
+                />
+              </div>
+              <div class="chips">
+                <button
+                  v-for="q in quickAmounts"
+                  :key="q.label"
+                  type="button"
+                  class="chip"
+                  :class="{ 'chip--on': payAmount === q.value && q.value > 0 }"
+                  @click="payAmount = q.value"
+                >
+                  {{ q.label }} <span class="chip__value num">· {{ q.value.toLocaleString('id-ID') }}</span>
+                </button>
+              </div>
             </div>
-            <div class="summary-card__stat">
-              <div class="summary-card__stat-label">Tunggakan</div>
-              <div class="summary-card__stat-value">
-                {{ unpaidInvoices.length }} bulan
-                <span v-if="unpaidInvoices.length > 0" class="summary-card__stat-hint">({{ tunggakanLabel }})</span>
+
+            <div class="field">
+              <span class="field__label">Promo / diskon (opsional)</span>
+              <div class="discount-row">
+                <div class="seg" role="group" aria-label="Jenis diskon">
+                  <button type="button" :class="{ 'seg--on': discountType === 'nominal' }" @click="discountType = 'nominal'">Rp</button>
+                  <button type="button" :class="{ 'seg--on': discountType === 'percent' }" @click="discountType = 'percent'">%</button>
+                </div>
+                <input
+                  v-model.number="discountValue"
+                  type="number"
+                  min="0"
+                  placeholder="0"
+                  aria-label="Nilai diskon"
+                  class="discount-input num"
+                />
+              </div>
+              <p v-if="discountAmount > 0" class="field__hint">
+                Diskon {{ rp(discountAmount) }}<template v-if="discountType === 'percent'"> ({{ discountValue }}% dari tunggakan)</template>
+              </p>
+            </div>
+          </div>
+
+          <!-- Top up saldo -->
+          <div v-else class="form-card card-surface">
+            <div class="banner banner--ok">
+              <PhCheckCircle size="16" weight="fill" />
+              <span>Tagihan bulan ini sudah lunas. Pembayaran tambahan disimpan sebagai saldo untuk periode berikutnya.</span>
+            </div>
+            <div class="field">
+              <label class="field__label" for="topup-amount">Tambah saldo (top up)</label>
+              <div class="amount-box">
+                <span class="amount-box__prefix">Rp</span>
+                <input
+                  id="topup-amount"
+                  v-model="saldoAmountText"
+                  inputmode="numeric"
+                  autocomplete="off"
+                  placeholder="0"
+                  class="amount-box__input num"
+                  @keydown.enter.prevent="openConfirm"
+                />
+              </div>
+              <div class="chips">
+                <button
+                  v-for="q in topupQuick"
+                  :key="q.value"
+                  type="button"
+                  class="chip"
+                  :class="{ 'chip--on': saldoAmount === q.value }"
+                  @click="saldoAmount = q.value"
+                >{{ q.label }}</button>
               </div>
             </div>
           </div>
-        </div>
-
-        <div v-if="alreadyPaidThisMonth" class="info-banner">
-          ✓ Tagihan bulan ini sudah lunas. Saldo tambahan disimpan untuk periode berikutnya.
-        </div>
-
-        <div v-if="!alreadyPaidThisMonth" class="card form-section">
-          <div class="form-section__title">Nominal Pembayaran</div>
-          <div class="amount-input">
-            <span class="amount-input__prefix">Rp</span>
-            <input type="number" v-model="payAmount" placeholder="0" class="amount-input__field" />
-          </div>
-
-          <div class="form-group mt-12">
-            <label class="input-label">Promo / Diskon (Opsional)</label>
-            <div class="discount-row">
-              <div class="discount-toggle">
-                <button type="button" :class="{ active: discountType === 'nominal' }" @click="discountType = 'nominal'">Rp</button>
-                <button type="button" :class="{ active: discountType === 'percent' }" @click="discountType = 'percent'">%</button>
-              </div>
-              <input type="number" v-model="discountValue" placeholder="0" class="discount-value-input" />
-            </div>
-          </div>
-
-          <button class="btn-outline-green" :disabled="payAmount <= 0" @click="simulatePayment">
-            Cek Rincian Tagihan
-          </button>
-        </div>
-
-        <div v-else class="card form-section">
-          <div class="form-section__title">Tambah Saldo (Top Up)</div>
-          <div class="amount-input">
-            <span class="amount-input__prefix">Rp</span>
-            <input type="number" v-model="saldoAmount" placeholder="Masukkan nominal saldo..." class="amount-input__field" />
-          </div>
-          <button class="btn-green full-width mt-12" @click="addSaldoOnly">Konfirmasi Top Up</button>
-        </div>
-
-        <div v-if="preview" class="card form-section">
-          <div class="form-section__title">Ringkasan Transaksi</div>
-          <div class="summary-list">
-            <div v-for="i in preview.closed" :key="i.id" class="summary-list__row">
-              <span>Lunas: {{ formatMonthId(i.month) }}</span>
-              <StatusBadge variant="paid" />
-            </div>
-            <div v-for="i in preview.partial" :key="i.id" class="summary-list__row">
-              <span>Cicil: {{ formatMonthId(i.month) }}</span>
-              <span class="text-sm">Rp {{ i.will_pay.toLocaleString('id-ID') }}</span>
-            </div>
-            <div v-if="preview.discount > 0" class="summary-list__row">
-              <span>Diskon{{ discountType === 'percent' ? ` (${discountValue}%)` : '' }}</span>
-              <span class="text-green text-bold">- Rp {{ preview.discount.toLocaleString('id-ID') }}</span>
-            </div>
-          </div>
-
-          <div class="dashed-divider"></div>
-
-          <div class="total-row">
-            <span>Estimasi Saldo Akhir</span>
-            <span class="total-row__value">Rp {{ preview.saldoAkhir.toLocaleString('id-ID') }}</span>
-          </div>
-
-          <p v-if="autoSubscribeUsedThisMonth()" class="hint-text">
-            *Saldo akan otomatis memotong tagihan bulan berjalan.
-          </p>
-
-          <button class="btn-green full-width mt-12" @click="openConfirm">Konfirmasi Pembayaran</button>
-        </div>
+        </template>
       </template>
-    </div>
+    </section>
 
-    <SheetModal v-model="showConfirm" title="Konfirmasi Pembayaran" subtitle="Periksa kembali rincian sebelum diproses">
+    <!-- ── Kolom 3: ringkasan ── -->
+    <aside v-if="selectedCustomer && !loading" class="pay-summary card-surface" aria-label="Ringkasan transaksi">
+      <!-- Hasil setelah berhasil -->
+      <template v-if="lastResult">
+        <div class="done">
+          <span class="done__icon"><PhCheckCircle size="28" weight="fill" /></span>
+          <div class="done__title">{{ lastResult.type === 'topup' ? 'Saldo ditambahkan' : 'Pembayaran tercatat' }}</div>
+          <div class="done__sub">{{ lastResult.name }} · {{ rp(lastResult.amount) }}</div>
+        </div>
+        <div v-if="lastResult.items?.length" class="alloc">
+          <div v-for="i in lastResult.items" :key="i.month" class="alloc__row">
+            <span class="alloc__month">{{ formatMonthId(i.month) }}</span>
+            <span class="alloc__pay num">{{ rp(i.pay) }}</span>
+            <StatusBadge :variant="i.status" />
+          </div>
+        </div>
+        <div class="totals num">
+          <div v-if="lastResult.discount" class="totals__row"><span>Diskon</span><span>− {{ rp(lastResult.discount) }}</span></div>
+          <div v-if="lastResult.type === 'payment'" class="totals__row"><span>Sisa tunggakan</span><span :class="{ 'text-red': lastResult.leftDebt > 0 }">{{ rp(lastResult.leftDebt) }}</span></div>
+          <div class="totals__row"><span>Saldo akhir</span><span class="text-green">{{ rp(lastResult.finalBalance) }}</span></div>
+        </div>
+        <button type="button" class="btn-primary-lg" @click="startNew">Transaksi baru</button>
+        <button type="button" class="btn-ghost" @click="selectCustomer(selectedCustomer)">Lihat pelanggan ini lagi</button>
+      </template>
+
+      <!-- Ringkasan top up -->
+      <template v-else-if="alreadyPaidThisMonth">
+        <h3 class="pay-summary__title">Ringkasan</h3>
+        <div class="totals num">
+          <div class="totals__row"><span>Saldo sekarang</span><span>{{ rp(currentBalance) }}</span></div>
+          <div class="totals__row"><span>Top up</span><span>{{ rp(saldoAmount) }}</span></div>
+          <div class="totals__row totals__row--strong"><span>Saldo akhir</span><span class="text-green">{{ rp(currentBalance + saldoAmount) }}</span></div>
+        </div>
+        <button type="button" class="btn-primary-lg" :disabled="!canTopup || processing" @click="openConfirm">
+          {{ processing ? 'Memproses…' : `Konfirmasi top up ${rp(saldoAmount)}` }}
+        </button>
+      </template>
+
+      <!-- Ringkasan pembayaran (live) -->
+      <template v-else>
+        <h3 class="pay-summary__title">Ringkasan</h3>
+        <p class="pay-summary__note">Pembayaran otomatis melunasi bulan paling lama lebih dulu.</p>
+        <div class="alloc">
+          <div v-for="i in allocation.items" :key="i.invoice.id" class="alloc__row">
+            <span class="alloc__month">{{ formatMonthId(i.invoice.month) }}</span>
+            <span class="alloc__pay num">{{ i.pay > 0 ? rp(i.pay) : '–' }}</span>
+            <StatusBadge :variant="i.status" />
+          </div>
+        </div>
+        <div class="totals num">
+          <div class="totals__row"><span>Diterima</span><span>{{ rp(payAmount) }}</span></div>
+          <div class="totals__row"><span>Diskon</span><span>{{ discountAmount ? '− ' + rp(discountAmount) : '–' }}</span></div>
+          <div class="totals__row"><span>Sisa tunggakan</span><span :class="{ 'text-red': allocation.leftDebt > 0 }">{{ rp(allocation.leftDebt) }}</span></div>
+          <div class="totals__row totals__row--strong"><span>Saldo akhir</span><span class="text-green">{{ rp(allocation.finalBalance) }}</span></div>
+        </div>
+        <button type="button" class="btn-primary-lg" :disabled="!canPay || processing" @click="openConfirm">
+          {{ processing ? 'Memproses…' : `Konfirmasi ${rp(payAmount)}` }}
+        </button>
+      </template>
+    </aside>
+
+    <SheetModal v-model="showConfirm" title="Konfirmasi" subtitle="Periksa kembali sebelum diproses">
       <div class="confirm-icon"><PhWallet size="22" weight="fill" /></div>
-      <div class="confirm-box">
+      <div class="confirm-box num">
+        <div class="confirm-box__row"><span>Pelanggan</span><span class="text-bold">{{ selectedCustomer?.name }}</span></div>
         <div class="confirm-box__row">
-          <span>Pelanggan</span>
-          <span class="text-bold">{{ selectedCustomer?.name }}</span>
+          <span>{{ alreadyPaidThisMonth ? 'Top up saldo' : 'Uang diterima' }}</span>
+          <span class="text-bold text-green">{{ rp(confirmAmount) }}</span>
         </div>
-        <div class="confirm-box__row">
-          <span>Total Bayar</span>
-          <span class="text-green text-bold">Rp {{ Number(payAmount || 0).toLocaleString('id-ID') }}</span>
-        </div>
+        <template v-if="!alreadyPaidThisMonth">
+          <div v-if="discountAmount" class="confirm-box__row"><span>Diskon</span><span>− {{ rp(discountAmount) }}</span></div>
+          <div v-for="i in allocation.items.filter(x => x.pay > 0)" :key="i.invoice.id" class="confirm-box__row">
+            <span>{{ formatMonthId(i.invoice.month) }}</span>
+            <span>{{ i.status === 'paid' ? 'Lunas' : 'Cicil ' + rp(i.pay) }}</span>
+          </div>
+          <div class="confirm-box__row"><span>Saldo akhir</span><span>{{ rp(allocation.finalBalance) }}</span></div>
+        </template>
       </div>
       <div class="confirm-actions">
-        <button class="btn-cancel" @click="showConfirm = false">Batal</button>
-        <button class="btn-confirm" @click="confirmProcess">Ya, Proses</button>
+        <button type="button" class="btn-cancel" @click="showConfirm = false">Batal</button>
+        <button type="button" class="btn-confirm" @click="confirmProcess">Ya, proses</button>
       </div>
     </SheetModal>
   </div>
 </template>
 
 <style scoped>
-.payment-page { max-width: 560px; }
+.num { font-variant-numeric: tabular-nums; }
+.text-red { color: var(--color-red); }
+.text-green { color: var(--color-green); }
+.text-bold { font-weight: 700; }
 
-/* ── Customer picker ── */
-.customer-picker__hint { font-size: 13px; color: var(--color-text-secondary); margin-bottom: 10px; }
-
-.customer-picker__search {
-  position: relative;
-  margin-bottom: 12px;
+.pay {
+  display: grid;
+  grid-template-columns: minmax(240px, 300px) minmax(0, 1fr) minmax(280px, 360px);
+  gap: 20px;
+  align-items: start;
+  max-width: 1320px;
 }
 
-.customer-picker__search-icon {
-  position: absolute;
-  left: 14px;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--color-text-secondary);
-}
-
-.customer-picker__input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 11px 40px 11px 36px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--color-card-border);
+.card-surface {
   background: var(--color-card-bg);
-  font-size: 13px;
-  font-family: inherit;
-  outline: none;
-  transition: var(--transition-input);
+  border: 1px solid var(--color-card-border);
+  border-radius: var(--radius-card-lg);
+  box-shadow: var(--shadow-card);
 }
 
-.customer-picker__input:focus { border-color: var(--color-green); }
+/* ── Picker ── */
+.pay-picker {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  position: sticky;
+  top: 0;
+  max-height: calc(100vh - 140px);
+}
 
-.customer-picker__clear {
+.pay-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.pay-search__icon {
   position: absolute;
-  right: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  border: none;
-  background: var(--color-chip-bg);
-  color: var(--color-text-tertiary);
+  left: 12px;
+  color: var(--color-text-secondary);
+  pointer-events: none;
+}
+
+.pay-search__input {
+  height: 44px;
+  padding: 0 36px;
+  border-radius: 12px;
+  border: 1.5px solid var(--color-card-border);
+  font-size: 14px;
+  font-family: inherit;
+  background: var(--color-surface);
+}
+
+.pay-search__input:focus { border-color: var(--color-green); background: #FFFFFF; }
+
+.pay-search__clear {
+  position: absolute;
+  right: 10px;
   width: 22px;
   height: 22px;
+  padding: 0;
   border-radius: 50%;
+  background: var(--color-chip-bg);
+  color: var(--color-text-tertiary);
   display: flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
 }
 
-.candidate-row {
-  background: var(--color-card-bg);
+.pay-picker__meta {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--color-text-quaternary);
+  padding: 0 4px;
+}
+
+.pay-picker__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  min-height: 120px;
+  margin: 0 -4px;
+  padding: 0 4px;
+}
+
+.pay-picker__more { font-size: 12px; color: var(--color-text-secondary); text-align: center; padding: 8px 0; }
+
+.pay-picker__tip {
+  font-size: 12px;
+  color: var(--color-text-quaternary);
+  border-top: 1px solid var(--color-divider);
+  padding-top: 10px;
+}
+
+.pay-picker__tip kbd {
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
   border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card);
-  padding: 12px 14px;
+  border-radius: 5px;
+  padding: 0 5px;
+  background: var(--color-surface);
+}
+
+.cust-row {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 8px;
-  cursor: pointer;
-  box-shadow: var(--shadow-card);
-  transition: var(--transition-card-clickable);
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: transparent;
+  text-align: left;
+  font-weight: 500;
+  color: var(--color-text-primary);
+  min-height: 52px;
 }
 
-.candidate-row__avatar {
-  width: 34px;
-  height: 34px;
+.cust-row:hover { background: var(--color-surface); }
+
+.cust-row--active,
+.cust-row--active:hover {
+  background: var(--color-green-tint);
+  box-shadow: inset 0 0 0 1px var(--color-green-tint-border);
+}
+
+.cust-row__avatar {
+  width: 36px;
+  height: 36px;
   border-radius: 10px;
   background: var(--color-chip-bg);
   color: var(--color-text-tertiary);
+  font-weight: 700;
+  font-size: 12px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: 700;
-  font-size: 13px;
   flex-shrink: 0;
 }
 
-.candidate-row__name { font-size: 14px; font-weight: 600; color: var(--color-text-primary); }
+.cust-row--active .cust-row__avatar { background: var(--color-green); color: #FFFFFF; }
 
-.candidate-row:hover {
-  transform: translateY(-1px);
-  border-color: var(--color-green-tint-border);
-}
+.cust-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.cust-row__name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cust-row__sub { font-size: 12px; color: var(--color-text-secondary); }
+.cust-row__balance { font-size: 11px; font-weight: 700; color: var(--color-green); white-space: nowrap; }
 
-.empty-state { text-align: center; padding: 32px 20px; color: var(--color-text-secondary); font-size: 13px; }
+.pay-empty { text-align: center; padding: 24px 8px; color: var(--color-text-secondary); font-size: 13px; }
 
-/* ── Payment detail ── */
-.btn-back {
-  border: none;
-  background: none;
-  color: var(--color-green);
-  font-size: 12px;
-  font-weight: 700;
-  padding: 0 0 12px;
-  cursor: pointer;
-}
+/* ── Main ── */
+.pay-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
-.loading-card {
+.pay-placeholder {
+  min-height: 320px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 60px 20px;
-  gap: 16px;
+  gap: 6px;
+  text-align: center;
+  padding: 32px;
   color: var(--color-text-secondary);
 }
 
+.pay-placeholder__title { font-size: 15px; font-weight: 700; color: var(--color-text-primary); margin-top: 6px; }
+.pay-placeholder__text { font-size: 13px; max-width: 320px; }
+
+.pay-back {
+  display: none;
+  align-self: flex-start;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  background: none;
+  color: var(--color-green);
+  font-size: 13px;
+}
+
+.cust-card {
+  padding: 18px 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+}
+
+.cust-card__avatar {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--color-green-tint);
+  color: var(--color-green);
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cust-card__info { flex: 1 1 200px; min-width: 0; }
+.cust-card__name { font-size: 18px; font-weight: 800; }
+.cust-card__sub { font-size: 13px; color: var(--color-text-secondary); }
+
+.cust-card__stats { display: flex; gap: 24px; }
+.stat-label { font-size: 12px; color: var(--color-text-secondary); }
+.stat-value { font-size: 18px; font-weight: 800; }
+.stat-hint { font-size: 11px; color: var(--color-text-secondary); }
+
+.pay-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 48px 20px;
+  color: var(--color-text-secondary);
+  font-size: 13px;
+}
+
 .spinner {
-  width: 36px; height: 36px;
+  width: 32px;
+  height: 32px;
   border: 4px solid var(--color-card-border);
   border-top-color: var(--color-green);
   border-radius: 50%;
@@ -577,83 +855,83 @@ const hasNoResults = computed(() => hasSearchQuery.value && filteredCustomers.va
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
-.summary-card {
-  background: var(--color-dark-surface);
-  border-radius: var(--radius-card-lg);
-  padding: 18px 20px;
-  color: #FFFFFF;
-  margin-bottom: 14px;
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation-duration: 3s; }
 }
 
-.summary-card__profile { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
-.summary-card__avatar {
-  width: 40px; height: 40px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.12);
-  display: flex; align-items: center; justify-content: center;
-  font-weight: 700; font-size: 15px;
-}
-.summary-card__name { font-size: 15px; font-weight: 800; }
-.summary-card__product { font-size: 12px; color: var(--color-dark-surface-text); }
-
-.summary-card__stats { display: flex; gap: 10px; }
-.summary-card__stat {
-  flex: 1;
-  background: rgba(255, 255, 255, 0.08);
-  border-radius: 12px;
-  padding: 10px 12px;
-}
-.summary-card__stat-label { font-size: 10px; color: var(--color-dark-surface-text); font-weight: 600; }
-.summary-card__stat-value { font-size: 15px; font-weight: 800; margin-top: 3px; }
-.summary-card__stat-hint { font-size: 10px; font-weight: 500; display: block; color: var(--color-dark-surface-text); }
-
-.info-banner {
-  background: var(--color-green-tint);
-  border: 1px solid var(--color-green-tint-border);
-  border-radius: var(--radius-card);
-  padding: 14px;
-  font-size: 12px;
-  color: var(--color-green-hover);
-  margin-bottom: 14px;
-}
-
-.form-section {
-  background: var(--color-card-bg);
-  border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card);
-  padding: 16px 18px;
-  margin-bottom: 14px;
-}
-
-.form-section__title { font-size: 13px; font-weight: 700; color: var(--color-text-primary); margin-bottom: 12px; }
-
-.form-group { display: flex; flex-direction: column; }
-.input-label { font-size: 12px; font-weight: 600; color: var(--color-text-tertiary); margin-bottom: 6px; }
-
-.amount-input {
+.banner {
   display: flex;
-  align-items: stretch;
-  border: 1px solid var(--color-card-border);
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
   border-radius: 12px;
-  overflow: hidden;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.banner svg { flex-shrink: 0; margin-top: 1px; }
+.banner--ok { background: var(--color-green-tint); color: var(--color-green-hover); border: 1px solid var(--color-green-tint-border); }
+.banner--info { background: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; }
+
+.form-card {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.field { display: flex; flex-direction: column; gap: 8px; }
+.field__label { font-size: 13px; font-weight: 600; color: var(--color-text-tertiary); }
+.field__hint { font-size: 12px; color: var(--color-green-hover); }
+
+.amount-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 64px;
+  padding: 0 16px;
+  border: 1.5px solid var(--color-card-border);
+  border-radius: 14px;
   transition: var(--transition-input);
 }
 
-.amount-input__prefix {
-  background: var(--color-surface);
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-text-secondary);
-  border-right: 1px solid var(--color-card-border);
+.amount-box:focus-within { border-color: var(--color-green); box-shadow: 0 0 0 3px rgba(5, 150, 105, .12); }
+.amount-box__prefix { font-size: 20px; font-weight: 700; color: var(--color-text-secondary); }
+
+.amount-box__input,
+.amount-box__input:focus {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  box-shadow: none;
+  font-size: 30px;
+  font-weight: 800;
+  font-family: inherit;
+  background: transparent;
 }
 
-/* ── Diskon segmented toggle ── */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.chip {
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--color-card-border);
+  background: #FFFFFF;
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.chip:hover { border-color: var(--color-green-tint-border); }
+.chip__value { color: var(--color-text-secondary); font-weight: 500; }
+.chip--on { border-color: var(--color-green); background: var(--color-green-tint); color: var(--color-green-hover); }
+.chip--on .chip__value { color: var(--color-green-hover); }
+
 .discount-row { display: flex; gap: 8px; }
 
-.discount-toggle {
+.seg {
   display: flex;
   border: 1px solid var(--color-card-border);
   border-radius: 12px;
@@ -661,97 +939,94 @@ const hasNoResults = computed(() => hasSearchQuery.value && filteredCustomers.va
   flex-shrink: 0;
 }
 
-.discount-toggle button {
+.seg button {
+  height: 44px;
   padding: 0 16px;
-  height: 38px;
-  border: none;
-  font-size: 13px;
-  font-weight: 700;
-  cursor: pointer;
+  border-radius: 0;
   background: #FFFFFF;
   color: var(--color-text-secondary);
-  font-family: inherit;
-  transition: background .15s, color .15s;
-}
-
-.discount-toggle button:last-child { border-left: 1px solid var(--color-card-border); }
-.discount-toggle button.active { background: var(--color-dark-surface); color: #FFFFFF; }
-
-.discount-value-input {
-  flex: 1;
-  min-width: 0;
-  border: 1px solid var(--color-card-border);
-  border-radius: 12px;
-  padding: 0 14px;
-  font-size: 14px;
-  font-weight: 700;
-  outline: none;
-  font-family: inherit;
-  transition: var(--transition-input);
-}
-
-.discount-value-input:focus { border-color: var(--color-green); }
-
-.amount-input__field {
-  flex: 1;
-  border: none;
-  padding: 11px 14px;
-  font-size: 15px;
-  font-weight: 700;
-  outline: none;
-  min-width: 0;
-  font-family: inherit;
-}
-
-.btn-outline-green {
-  width: 100%;
-  margin-top: 12px;
-  padding: 11px;
-  border-radius: var(--radius-pill);
-  border: 1.5px solid var(--color-green);
-  background: #FFFFFF;
-  color: var(--color-green);
-  font-weight: 700;
   font-size: 13px;
-  cursor: pointer;
 }
 
-.btn-outline-green:disabled { opacity: 0.5; cursor: not-allowed; }
+.seg button + button { border-left: 1px solid var(--color-card-border); }
+.seg .seg--on { background: var(--color-dark-surface); color: #FFFFFF; }
 
-.btn-green {
-  padding: 12px;
-  border-radius: var(--radius-pill);
-  border: none;
+.discount-input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  border-radius: 12px;
+  font-weight: 700;
+  font-family: inherit;
+}
+
+/* ── Summary ── */
+.pay-summary {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: sticky;
+  top: 0;
+}
+
+.pay-summary__title { font-size: 16px; font-weight: 700; }
+.pay-summary__note { font-size: 12px; color: var(--color-text-secondary); margin-top: -8px; }
+
+.alloc { display: flex; flex-direction: column; gap: 6px; }
+
+.alloc__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--color-surface);
+}
+
+.alloc__month { flex: 1; font-size: 13px; font-weight: 600; }
+.alloc__pay { font-size: 13px; color: var(--color-text-tertiary); }
+
+.totals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 14px;
+  border-top: 1px dashed var(--color-card-border);
+  padding-top: 12px;
+}
+
+.totals__row { display: flex; justify-content: space-between; gap: 12px; }
+.totals__row > span:first-child { color: var(--color-text-secondary); }
+.totals__row > span:last-child { font-weight: 600; }
+.totals__row--strong > span:last-child { font-weight: 800; }
+
+.btn-primary-lg {
+  height: 52px;
+  border-radius: 14px;
   background: var(--color-green);
   color: #FFFFFF;
-  font-weight: 700;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.btn-primary-lg:hover:not(:disabled) { background: var(--color-green-hover); }
+.btn-primary-lg:disabled { opacity: .45; cursor: not-allowed; }
+
+.btn-ghost {
+  height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--color-card-border);
+  background: #FFFFFF;
+  color: var(--color-text-primary);
   font-size: 13px;
-  cursor: pointer;
+  font-weight: 600;
 }
 
-.btn-green:hover { background: var(--color-green-hover); }
-.full-width { width: 100%; }
-.mt-12 { margin-top: 12px; }
-
-.summary-list__row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 12px;
-  padding: 6px 0;
-  color: var(--color-text-tertiary);
-}
-
-.dashed-divider { border-top: 1px dashed var(--color-card-border); margin: 10px 0; }
-
-.total-row { display: flex; justify-content: space-between; font-size: 14px; }
-.total-row__value { color: var(--color-green); font-weight: 800; }
-
-.hint-text { font-size: 11px; color: var(--color-text-secondary); margin-top: 8px; }
-
-.text-sm { font-size: 12px; }
-.text-bold { font-weight: 700; }
-.text-green { color: var(--color-green); }
+.done { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; padding: 8px 0; }
+.done__icon { color: var(--color-green); }
+.done__title { font-size: 16px; font-weight: 800; }
+.done__sub { font-size: 13px; color: var(--color-text-secondary); }
 
 /* ── Confirm sheet ── */
 .confirm-icon {
@@ -771,41 +1046,50 @@ const hasNoResults = computed(() => hasSearchQuery.value && filteredCustomers.va
   border-radius: 12px;
   padding: 14px;
   margin-bottom: 16px;
-}
-
-.confirm-box__row {
   display: flex;
-  justify-content: space-between;
-  font-size: 13px;
-  margin-bottom: 8px;
-  color: var(--color-text-secondary);
+  flex-direction: column;
+  gap: 8px;
 }
 
-.confirm-box__row:last-child { margin-bottom: 0; }
-
+.confirm-box__row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--color-text-secondary); }
 .confirm-actions { display: flex; gap: 10px; }
 
 .btn-cancel {
   flex: 1;
   padding: 12px;
-  border-radius: var(--radius-pill);
   border: 1px solid var(--color-card-border);
   background: #FFFFFF;
   color: var(--color-text-tertiary);
-  font-weight: 700;
   font-size: 13px;
-  cursor: pointer;
 }
 
 .btn-confirm {
   flex: 1;
   padding: 12px;
-  border-radius: var(--radius-pill);
-  border: none;
   background: var(--color-green);
   color: #FFFFFF;
-  font-weight: 700;
   font-size: 13px;
-  cursor: pointer;
+}
+
+/* ── Responsif ── */
+@media (max-width: 1280px) {
+  .pay { grid-template-columns: minmax(240px, 280px) minmax(0, 1fr); }
+  .pay-summary { grid-column: 2; position: static; }
+}
+
+@media (max-width: 1024px) {
+  .pay { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .pay-summary { grid-column: auto; }
+  .pay-picker { position: static; max-height: none; }
+  .pay-picker__list { max-height: none; }
+  .pay-picker__tip { display: none; }
+  .pay--selected .pay-picker { display: none; }
+  .pay:not(.pay--selected) .pay-main { display: none; }
+  .pay-back { display: inline-flex; }
+}
+
+@media (max-width: 480px) {
+  .cust-card__stats { width: 100%; justify-content: space-between; }
+  .amount-box__input, .amount-box__input:focus { font-size: 26px; }
 }
 </style>
