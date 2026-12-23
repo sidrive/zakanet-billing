@@ -24,10 +24,11 @@ export function useDashboard() {
         console.warn("Error fetching customers:", e)
       }
 
+      // Info ringkas pelanggan untuk daftar "Perlu ditagih" (tombol WA & nama paket)
       const clientMap = {}
       clientsSnap.docs.forEach(doc => {
         const clientData = doc.data()
-        clientMap[doc.id] = clientData.name
+        clientMap[doc.id] = { phone: clientData.phone || "", product_name: clientData.product_name || "" }
       })
 
       // 2️⃣ ambil invoices bulan ini (dengan fallback jika query gagal)
@@ -219,17 +220,28 @@ export function useDashboard() {
         totalOutstandingAll += outstanding
       })
 
+      const openCountMap = {}
+      unpaidAllDocs.forEach(data => {
+        openCountMap[data.customer_id] = (openCountMap[data.customer_id] || 0) + 1
+      })
+      const debtorCount = Object.values(debtMap).filter(v => v > 0).length
+
       debtList = debtList.map(item => {
         const totalCustomerDebt = debtMap[item.customer_id]
+        const extra = {
+          ...(clientMap[item.customer_id] || {}),
+          open_count: openCountMap[item.customer_id] || 1
+        }
 
         if (totalCustomerDebt !== undefined) {
           return {
             ...item,
+            ...extra,
             total_outstanding: totalCustomerDebt
           }
         }
 
-        return item
+        return { ...item, ...extra }
       })
 
       // Query 5 pembayaran terbaru (dengan fallback jika index created_at belum ada)
@@ -276,6 +288,7 @@ export function useDashboard() {
         totalRevenue,
         totalOutstandingMonth,
         totalOutstandingAll,
+        debtorCount,
         totalBillableAmount,
         baseIspShare,
         totalIspBillExpensesMonth,
