@@ -3,6 +3,8 @@ import { ref, computed, onMounted, onBeforeUnmount, nextTick } from "vue"
 import { useRoute } from "vue-router"
 import { PhMagnifyingGlass, PhX, PhWallet, PhCheckCircle, PhArrowLeft, PhInfo } from "@phosphor-icons/vue"
 import { getCustomers } from "../services/customerService"
+import { getBillingStatusMap } from "../services/customerReportService"
+import { digitsOnly } from "../utils/mask"
 import { getOpenInvoices, createPayment, ensureInvoiceThisMonth, applyAutoSubscribe } from "../services/paymentService"
 import { doc, updateDoc, getDoc } from "firebase/firestore"
 import { db } from "../firebase"
@@ -22,10 +24,25 @@ const customersLoading = ref(true)
 const searchQuery = ref("")
 const searchInput = ref(null)
 
+// Status tagihan per pelanggan (tunggakan + status bulan ini) untuk daftar.
+// Gagal dimuat tidak menghalangi pembayaran — daftar tetap tampil tanpa status.
+const billingMap = ref(new Map())
+const EMPTY_BILLING = { debt: 0, openCount: 0, currentStatus: null }
+const billingOf = (c) => billingMap.value.get(c?.id) || EMPTY_BILLING
+
+async function loadBilling() {
+  try {
+    billingMap.value = await getBillingStatusMap()
+  } catch (err) {
+    console.error("Gagal memuat status tagihan:", err)
+  }
+}
+
 async function loadCustomers() {
   customersLoading.value = true
   try {
-    customers.value = await getCustomers()
+    const [list] = await Promise.all([getCustomers(), loadBilling()])
+    customers.value = list
   } finally {
     customersLoading.value = false
   }
@@ -40,25 +57,33 @@ loadCustomers().then(() => {
 
 const LIST_LIMIT = 50
 
-const filteredCustomers = computed(() => {
+// Filter status: semua | belum lunas (ada tunggakan) | lunas
+const listFilter = ref("all")
+const isUnpaid = (c) => c.is_active !== false && billingOf(c).debt > 0
+const isPaidUp = (c) => c.is_active !== false && billingOf(c).debt <= 0 && billingOf(c).currentStatus === "paid"
+
+const filterCounts = computed(() => ({
+  all: customers.value.length,
+  unpaid: customers.value.filter(isUnpaid).length,
+  paid: customers.value.filter(isPaidUp).length
+}))
+
+const matchedCustomers = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
-  const list = q
-    ? customers.value.filter(c =>
-        c.name?.toLowerCase().includes(q) ||
-        String(c.phone || "").includes(q) ||
-        c.id.toString().includes(q)
-      )
-    : [...customers.value].sort((a, b) => (a.name || "").localeCompare(b.name || ""))
-  return list.slice(0, LIST_LIMIT)
+  const qDigits = digitsOnly(q)
+  const byFilter = listFilter.value === "unpaid" ? isUnpaid : listFilter.value === "paid" ? isPaidUp : () => true
+  const list = customers.value.filter(c =>
+    byFilter(c) && (!q ||
+      c.name?.toLowerCase().includes(q) ||
+      String(c.phone || "").includes(q) ||
+      c.id.toString().includes(q) ||
+      (qDigits.length >= 4 && digitsOnly(c.nik).includes(qDigits)))
+  )
+  return q ? list : list.sort((a, b) => (a.name || "").localeCompare(b.name || ""))
 })
 
-const totalMatches = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return customers.value.length
-  return customers.value.filter(c =>
-    c.name?.toLowerCase().includes(q) || String(c.phone || "").includes(q) || c.id.toString().includes(q)
-  ).length
-})
+const filteredCustomers = computed(() => matchedCustomers.value.slice(0, LIST_LIMIT))
+const totalMatches = computed(() => matchedCustomers.value.length)
 
 // Tekan "/" di mana saja untuk langsung ke kolom pencarian pelanggan.
 function onKeydown(e) {
@@ -362,7 +387,7 @@ const confirmAmount = computed(() => alreadyPaidThisMonth.value ? saldoAmount.va
           ref="searchInput"
           v-model="searchQuery"
           type="search"
-          placeholder="Cari nama atau no HP…"
+          placeholder="Cari nama, no HP, atau NIK…"
           aria-label="Cari pelanggan"
           class="pay-search__input"
           @keydown.enter.prevent="onSearchEnter"
@@ -372,10 +397,23 @@ const confirmAmount = computed(() => alreadyPaidThisMonth.value ? saldoAmount.va
         </button>
       </label>
 
+      <div class="pay-filter" role="tablist" aria-label="Filter status tagihan">
+        <button
+          v-for="f in [{ key: 'all', label: 'Semua' }, { key: 'unpaid', label: 'Belum lunas' }, { key: 'paid', label: 'Lunas' }]"
+          :key="f.key"
+          type="button"
+          role="tab"
+          :aria-selected="listFilter === f.key"
+          class="pay-filter__chip"
+          :class="{ 'is-on': listFilter === f.key }"
+          @click="listFilter = f.key"
+        >{{ f.label }} <span class="num">{{ filterCounts[f.key] }}</span></button>
+      </div>
+
       <div class="pay-picker__meta">
         <span v-if="customersLoading">Memuat pelanggan…</span>
         <span v-else-if="searchQuery">Hasil · {{ totalMatches }}</span>
-        <span v-else>Semua pelanggan · {{ totalMatches }}</span>
+        <span v-else>{{ listFilter === 'unpaid' ? 'Belum lunas' : listFilter === 'paid' ? 'Lunas' : 'Semua pelanggan' }} · {{ totalMatches }}</span>
       </div>
 
       <div class="pay-picker__list">
@@ -393,8 +431,16 @@ const confirmAmount = computed(() => alreadyPaidThisMonth.value ? saldoAmount.va
             <span class="cust-row__name">{{ c.name }}</span>
             <span class="cust-row__sub">{{ c.product_name || 'Tanpa paket' }}</span>
           </span>
-          <StatusBadge v-if="c.is_active === false" variant="inactive" />
-          <span v-else-if="c.balance > 0" class="cust-row__balance num">{{ rp(c.balance) }}</span>
+          <span class="cust-row__end">
+            <StatusBadge v-if="c.is_active === false" variant="inactive" />
+            <template v-else-if="billingOf(c).debt > 0">
+              <span class="cust-row__debt num">{{ rp(billingOf(c).debt) }}</span>
+              <span class="cust-row__state is-red">{{ billingOf(c).openCount > 1 ? `Nunggak ${billingOf(c).openCount} bln` : billingOf(c).currentStatus === 'partial' ? 'Bayar sebagian' : 'Belum lunas' }}</span>
+            </template>
+            <span v-else-if="billingOf(c).currentStatus === 'paid'" class="cust-row__state is-green">Lunas</span>
+            <span v-else class="cust-row__state">Belum terbit</span>
+            <span v-if="c.is_active !== false && c.balance > 0" class="cust-row__balance num">Saldo {{ rp(c.balance) }}</span>
+          </span>
         </button>
         <p v-if="totalMatches > LIST_LIMIT" class="pay-picker__more">
           {{ totalMatches - LIST_LIMIT }} lainnya — persempit pencarian
@@ -778,7 +824,21 @@ const confirmAmount = computed(() => alreadyPaidThisMonth.value ? saldoAmount.va
 .cust-row__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .cust-row__name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cust-row__sub { font-size: 12px; color: var(--color-text-secondary); }
-.cust-row__balance { font-size: 11px; font-weight: 700; color: var(--color-green); white-space: nowrap; }
+.cust-row__end { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; flex-shrink: 0; }
+.cust-row__debt { font-size: 13px; font-weight: 700; color: var(--color-red); white-space: nowrap; }
+.cust-row__state { font-size: 11px; font-weight: 700; white-space: nowrap; color: var(--color-text-secondary); }
+.cust-row__state.is-red { color: var(--color-red); }
+.cust-row__state.is-green { color: var(--color-green-hover); background: var(--color-green-tint); padding: 2px 8px; border-radius: var(--radius-pill); }
+.cust-row__balance { font-size: 11px; font-weight: 600; color: var(--color-green-hover); white-space: nowrap; }
+.pay-filter { display: flex; gap: 6px; margin-top: 10px; overflow-x: auto; }
+.pay-filter__chip {
+  display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 11px; border-radius: var(--radius-pill);
+  border: 1px solid var(--color-card-border); background: var(--color-card-bg); color: var(--color-text-tertiary);
+  font-family: inherit; font-size: 12px; font-weight: 700; white-space: nowrap;
+}
+.pay-filter__chip .num { color: var(--color-text-secondary); font-weight: 600; }
+.pay-filter__chip.is-on { background: var(--color-dark-surface); border-color: var(--color-dark-surface); color: #FFFFFF; }
+.pay-filter__chip.is-on .num { color: var(--color-dark-surface-text); }
 
 .pay-empty { text-align: center; padding: 24px 8px; color: var(--color-text-secondary); font-size: 13px; }
 
