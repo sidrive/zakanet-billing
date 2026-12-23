@@ -1,6 +1,6 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount, watch, computed } from "vue"
-import { PhPlus, PhX } from "@phosphor-icons/vue"
+import { PhPlus, PhX, PhEye, PhEyeSlash } from "@phosphor-icons/vue"
 import { useRoute } from "vue-router"
 import { addCustomer, getCustomers, updateCustomer } from "../services/customerService"
 import { getActiveProducts } from "../services/productService"
@@ -12,6 +12,16 @@ import SheetModal from "@/components/SheetModal.vue"
 import StatusBadge from "@/components/StatusBadge.vue"
 import { useToast } from "@/composables/useToast"
 import { maskNik, digitsOnly } from "@/utils/mask"
+
+// NIK disamarkan secara default; bisa dibuka penuh selama sesi tab ini
+// (sessionStorage → kembali tersamar saat tab/browser ditutup).
+const NIK_PREF_KEY = "zn:show-full-nik"
+const showFullNik = ref(sessionStorage.getItem(NIK_PREF_KEY) === "1")
+function toggleFullNik() {
+  showFullNik.value = !showFullNik.value
+  sessionStorage.setItem(NIK_PREF_KEY, showFullNik.value ? "1" : "0")
+}
+const nikText = (nik) => (showFullNik.value ? String(nik ?? "").trim() : maskNik(nik)) || "–"
 
 const { showToast } = useToast()
 
@@ -337,7 +347,21 @@ onMounted(() => {
             <thead>
               <tr>
                 <th scope="col">Pelanggan</th>
-                <th scope="col" class="col-nik">NIK / KTP</th>
+                <th scope="col" class="col-nik">
+                  <span class="nik-head">
+                    NIK / KTP
+                    <button
+                      type="button"
+                      class="nik-toggle"
+                      :aria-pressed="showFullNik"
+                      :title="showFullNik ? 'Samarkan NIK' : 'Tampilkan NIK lengkap'"
+                      @click.stop="toggleFullNik"
+                    >
+                      <component :is="showFullNik ? PhEyeSlash : PhEye" size="14" weight="bold" />
+                      {{ showFullNik ? 'Samarkan' : 'Tampilkan' }}
+                    </button>
+                  </span>
+                </th>
                 <th scope="col">Paket</th>
                 <th scope="col" class="t-right">Tagihan/bln</th>
                 <th scope="col" class="t-right">Saldo</th>
@@ -361,7 +385,7 @@ onMounted(() => {
                     </span>
                   </button>
                 </td>
-                <td class="col-nik num t-muted nowrap" :title="c.nik ? 'NIK lengkap ada di panel detail' : ''">{{ maskNik(c.nik) || '–' }}</td>
+                <td class="col-nik num t-muted nowrap">{{ nikText(c.nik) }}</td>
                 <td class="t-muted">{{ c.product_name || 'Tanpa paket' }}</td>
                 <td class="t-right num">{{ rp(c.custom_price) }}</td>
                 <td class="t-right num t-muted">{{ c.balance > 0 ? rp(c.balance) : '–' }}</td>
@@ -748,6 +772,13 @@ onMounted(() => {
 .cust-detail :deep(.cd__head) { padding-right: 28px; }
 
 .nowrap { white-space: nowrap; }
+.nik-head { display: inline-flex; align-items: center; gap: 8px; }
+.nik-toggle {
+  display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: var(--radius-pill);
+  border: 1px solid var(--color-card-border); background: var(--color-card-bg); color: var(--color-text-tertiary);
+  font-family: inherit; font-size: 11px; font-weight: 700; text-transform: none; letter-spacing: 0;
+}
+.nik-toggle:hover, .nik-toggle[aria-pressed="true"] { color: var(--color-green-hover); border-color: var(--color-green); }
 /* Panel detail terbuka di layar sedang: NIK sudah tampil lengkap di panel, kolomnya disembunyikan */
 @media (max-width: 1500px) {
   .cust-page--with-detail .col-nik { display: none; }
