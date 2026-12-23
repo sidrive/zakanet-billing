@@ -1,5 +1,6 @@
 <script setup>
 import { onMounted, computed, ref } from "vue"
+import { useRoute } from "vue-router"
 import { Line, Doughnut } from "vue-chartjs"
 import {
   Chart as ChartJS,
@@ -28,7 +29,10 @@ ChartJS.register(
 
 const { loading, error, reportData, settlementData, detailRows, selectedMonth, loadReports, setMonth } = useReports()
 
-const activeTab = ref("pnl") // "pnl" | "settlement" | "analytics"
+const TAB_KEYS = ["pnl", "settlement", "analytics"]
+const route = useRoute()
+// ?tab=settlement dipakai tombol "Cetak nota setoran" di Dashboard
+const activeTab = ref(TAB_KEYS.includes(route.query.tab) ? route.query.tab : "pnl")
 const trendView = ref("daily")
 const detailSearch = ref("")
 const detailStatusFilter = ref("all")

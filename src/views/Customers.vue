@@ -1,6 +1,7 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount, watch, computed } from "vue"
 import { PhPlus, PhX } from "@phosphor-icons/vue"
+import { useRoute } from "vue-router"
 import { addCustomer, getCustomers, updateCustomer } from "../services/customerService"
 import { getActiveProducts } from "../services/productService"
 import SearchInput from "@/components/SearchInput.vue"
@@ -26,7 +27,9 @@ const productId = ref("")
 const price = ref("")
 const password = ref("")
 const searchQuery = ref("")
-const filterStatus = ref("all")
+// ?filter=debt dipakai tombol "Lihat semua" di Dashboard
+const route = useRoute()
+const filterStatus = ref(["all", "active", "debt", "inactive"].includes(route.query.filter) ? route.query.filter : "all")
 
 const filterOptions = [
   { key: "all", label: "Semua" },
