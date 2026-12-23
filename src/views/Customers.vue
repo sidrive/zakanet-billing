@@ -11,6 +11,7 @@ import { currentMonth, formatMonthId } from "../utils/date"
 import SheetModal from "@/components/SheetModal.vue"
 import StatusBadge from "@/components/StatusBadge.vue"
 import { useToast } from "@/composables/useToast"
+import { maskNik, digitsOnly } from "@/utils/mask"
 
 const { showToast } = useToast()
 
@@ -198,11 +199,13 @@ const statusCounts = computed(() => {
 
 const filteredCustomers = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
+  const qDigits = digitsOnly(q)
   const list = customers.value.filter((c) => {
     const matchesSearch = !q ||
       c.name.toLowerCase().includes(q) ||
       (c.phone && c.phone.includes(q)) ||
-      (c.address && c.address.toLowerCase().includes(q))
+      (c.address && c.address.toLowerCase().includes(q)) ||
+      (qDigits.length >= 4 && digitsOnly(c.nik).includes(qDigits))
     const matchesProduct = !filterProduct.value || c.product_id === filterProduct.value
     return matchesSearch && matchesProduct && matchesStatus(c, filterStatus.value)
   })
@@ -295,7 +298,7 @@ onMounted(() => {
   <div class="cust-page" :class="{ 'cust-page--with-detail': selected && isWide }">
     <section class="cust-list">
       <div class="cust-toolbar">
-        <SearchInput v-model="searchQuery" placeholder="Cari nama, no HP, atau alamat" class="cust-toolbar__search" />
+        <SearchInput v-model="searchQuery" placeholder="Cari nama, no HP, NIK, atau alamat" class="cust-toolbar__search" />
         <select v-model="filterProduct" class="cust-select" aria-label="Filter paket">
           <option value="">Semua paket</option>
           <option v-for="p in products" :key="p.id" :value="p.id">{{ p.name }}</option>
@@ -334,6 +337,7 @@ onMounted(() => {
             <thead>
               <tr>
                 <th scope="col">Pelanggan</th>
+                <th scope="col" class="col-nik">NIK / KTP</th>
                 <th scope="col">Paket</th>
                 <th scope="col" class="t-right">Tagihan/bln</th>
                 <th scope="col" class="t-right">Saldo</th>
@@ -357,6 +361,7 @@ onMounted(() => {
                     </span>
                   </button>
                 </td>
+                <td class="col-nik num t-muted nowrap" :title="c.nik ? 'NIK lengkap ada di panel detail' : ''">{{ maskNik(c.nik) || '–' }}</td>
                 <td class="t-muted">{{ c.product_name || 'Tanpa paket' }}</td>
                 <td class="t-right num">{{ rp(c.custom_price) }}</td>
                 <td class="t-right num t-muted">{{ c.balance > 0 ? rp(c.balance) : '–' }}</td>
@@ -741,6 +746,12 @@ onMounted(() => {
 }
 
 .cust-detail :deep(.cd__head) { padding-right: 28px; }
+
+.nowrap { white-space: nowrap; }
+/* Panel detail terbuka di layar sedang: NIK sudah tampil lengkap di panel, kolomnya disembunyikan */
+@media (max-width: 1500px) {
+  .cust-page--with-detail .col-nik { display: none; }
+}
 
 @media (max-width: 768px) {
   .cust-table-wrap { display: none; }
