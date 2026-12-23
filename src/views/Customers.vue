@@ -1,10 +1,12 @@
 <script setup>
-import { ref, onMounted, watch, computed } from "vue"
-import { PhPlus } from "@phosphor-icons/vue"
+import { ref, onMounted, onBeforeUnmount, watch, computed } from "vue"
+import { PhPlus, PhX } from "@phosphor-icons/vue"
 import { addCustomer, getCustomers, updateCustomer } from "../services/customerService"
 import { getActiveProducts } from "../services/productService"
 import SearchInput from "@/components/SearchInput.vue"
-import FilterChips from "@/components/FilterChips.vue"
+import CustomerDetail from "@/components/CustomerDetail.vue"
+import { getBillingStatusMap, getCustomerPaymentHistory } from "../services/customerReportService"
+import { currentMonth, formatMonthId } from "../utils/date"
 import SheetModal from "@/components/SheetModal.vue"
 import StatusBadge from "@/components/StatusBadge.vue"
 import { useToast } from "@/composables/useToast"
@@ -29,8 +31,57 @@ const filterStatus = ref("all")
 const filterOptions = [
   { key: "all", label: "Semua" },
   { key: "active", label: "Aktif" },
+  { key: "debt", label: "Belum lunas" },
   { key: "inactive", label: "Nonaktif" },
 ]
+
+const filterProduct = ref("")
+const sortBy = ref("name")
+
+// ── Status tagihan (tunggakan & status bulan berjalan) ─────
+const billingMap = ref(new Map())
+const EMPTY_BILLING = { debt: 0, openCount: 0, currentStatus: null }
+const billingOf = (c) => billingMap.value.get(c?.id) || EMPTY_BILLING
+const monthLabel = formatMonthId(currentMonth()).replace(/^\w/, ch => ch.toUpperCase())
+
+async function loadBilling() {
+  try {
+    billingMap.value = await getBillingStatusMap()
+  } catch (err) {
+    console.error("Gagal memuat status tagihan:", err)
+  }
+}
+
+const rp = (n) => "Rp " + Number(n || 0).toLocaleString("id-ID")
+const initials = (name = "") =>
+  name.split(" ").filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?"
+
+// ── Detail pelanggan (panel kanan / sheet di layar kecil) ──
+const selected = ref(null)
+const history = ref([])
+const loadingHistory = ref(false)
+let historyToken = 0
+
+async function selectCustomer(c) {
+  selected.value = c
+  history.value = []
+  loadingHistory.value = true
+  const token = ++historyToken
+  try {
+    const { rows } = await getCustomerPaymentHistory(c.id)
+    if (token === historyToken) history.value = rows
+  } catch (err) {
+    console.error("Gagal memuat riwayat:", err)
+  } finally {
+    if (token === historyToken) loadingHistory.value = false
+  }
+}
+
+const wideQuery = window.matchMedia("(min-width: 1100px)")
+const isWide = ref(wideQuery.matches)
+const onWideChange = (e) => { isWide.value = e.matches }
+wideQuery.addEventListener("change", onWideChange)
+onBeforeUnmount(() => wideQuery.removeEventListener("change", onWideChange))
 
 const isSubmitting = ref(false);
 const isLoadingList = ref(false);
@@ -94,6 +145,9 @@ async function submitEdit() {
   try {
     await updateCustomer(editForm.value.id, editForm.value)
     await loadCustomers()
+    if (selected.value?.id === editForm.value.id) {
+      selected.value = customers.value.find(c => c.id === editForm.value.id) || null
+    }
     isEditOpen.value = false
     showToast("Perubahan pelanggan disimpan")
   } catch (err) {
@@ -123,20 +177,40 @@ const joinFull = (ts) => {
   return d ? `${d.getDate()} ${MONTHS_FULL_ID[d.getMonth()]} ${d.getFullYear()}` : ""
 }
 
+function matchesStatus(c, key) {
+  if (key === "active") return c.is_active
+  if (key === "inactive") return !c.is_active
+  if (key === "debt") return billingOf(c).debt > 0
+  return true
+}
+
+const statusCounts = computed(() => {
+  const counts = {}
+  for (const opt of filterOptions) {
+    counts[opt.key] = customers.value.filter(c => matchesStatus(c, opt.key)).length
+  }
+  return counts
+})
+
 const filteredCustomers = computed(() => {
-  return customers.value.filter((customer) => {
-    const matchesSearch =
-      customer.name.toLowerCase().includes(searchQuery.value.toLowerCase()) ||
-      (customer.phone && customer.phone.includes(searchQuery.value));
+  const q = searchQuery.value.trim().toLowerCase()
+  const list = customers.value.filter((c) => {
+    const matchesSearch = !q ||
+      c.name.toLowerCase().includes(q) ||
+      (c.phone && c.phone.includes(q)) ||
+      (c.address && c.address.toLowerCase().includes(q))
+    const matchesProduct = !filterProduct.value || c.product_id === filterProduct.value
+    return matchesSearch && matchesProduct && matchesStatus(c, filterStatus.value)
+  })
 
-    const matchesStatus =
-      filterStatus.value === 'all' ||
-      (filterStatus.value === 'active' && customer.is_active) ||
-      (filterStatus.value === 'inactive' && !customer.is_active);
-
-    return matchesSearch && matchesStatus;
-  });
-});
+  if (sortBy.value === "debt") {
+    list.sort((a, b) => billingOf(b).debt - billingOf(a).debt || a.name.localeCompare(b.name, "id"))
+  } else if (sortBy.value === "name") {
+    list.sort((a, b) => a.name.localeCompare(b.name, "id"))
+  }
+  // "newest" = urutan bawaan getCustomers (created_at desc)
+  return list
+})
 
 async function loadCustomers() {
   isLoadingList.value = true;
@@ -209,46 +283,143 @@ async function submitCustomer() {
 onMounted(() => {
   loadProducts()
   loadCustomers()
+  loadBilling()
 })
 </script>
 
 <template>
-  <div class="customer-page">
-    <div class="customer-toolbar">
-      <SearchInput v-model="searchQuery" placeholder="Cari nama atau no HP" class="customer-toolbar__search" />
-      <div class="customer-toolbar__filters">
-        <FilterChips :options="filterOptions" v-model="filterStatus" />
+  <div class="cust-page" :class="{ 'cust-page--with-detail': selected && isWide }">
+    <section class="cust-list">
+      <div class="cust-toolbar">
+        <SearchInput v-model="searchQuery" placeholder="Cari nama, no HP, atau alamat" class="cust-toolbar__search" />
+        <select v-model="filterProduct" class="cust-select" aria-label="Filter paket">
+          <option value="">Semua paket</option>
+          <option v-for="p in products" :key="p.id" :value="p.id">{{ p.name }}</option>
+        </select>
+        <select v-model="sortBy" class="cust-select" aria-label="Urutkan">
+          <option value="name">Urut nama A–Z</option>
+          <option value="debt">Tunggakan terbesar</option>
+          <option value="newest">Terbaru bergabung</option>
+        </select>
+        <button type="button" class="btn-add" @click="isAddOpen = true">
+          <PhPlus size="16" weight="bold" /> <span>Tambah pelanggan</span>
+        </button>
       </div>
-      <button class="btn-add-customer" @click="isAddOpen = true">
-        <PhPlus size="16" weight="bold" /> <span class="btn-add-customer__label">Tambah</span>
-      </button>
-    </div>
 
-    <div v-if="isLoadingList" class="card loading-card">
-      <div class="spinner"></div>
-      <p>Memuat data pelanggan...</p>
-    </div>
+      <div class="cust-chips" role="group" aria-label="Filter status">
+        <button
+          v-for="opt in filterOptions"
+          :key="opt.key"
+          type="button"
+          class="cust-chip"
+          :class="{ 'cust-chip--on': filterStatus === opt.key }"
+          @click="filterStatus = opt.key"
+        >
+          {{ opt.label }} <span class="num cust-chip__count">{{ statusCounts[opt.key] }}</span>
+        </button>
+      </div>
 
-    <template v-else>
-      <div class="customer-grid">
-        <div v-for="c in filteredCustomers" :key="c.id" class="customer-card" @click="openEdit(c)">
-          <div class="customer-card__top">
-            <div class="customer-card__avatar">{{ c.name.charAt(0) }}</div>
-            <div class="customer-card__info">
-              <div class="customer-card__name">{{ c.name }}</div>
-              <div class="customer-card__phone">{{ c.phone || 'No HP -' }} · {{ joinShort(c.join_date) }}</div>
-            </div>
-            <StatusBadge :variant="c.is_active ? 'active' : 'inactive'" />
-          </div>
-          <div class="customer-card__footer">
-            <span>{{ c.product_name || 'Tanpa Paket' }} · Rp {{ c.custom_price.toLocaleString('id-ID') }}</span>
-            <span v-if="c.balance > 0" class="customer-card__balance">Saldo Rp {{ c.balance.toLocaleString('id-ID') }}</span>
-          </div>
+      <div v-if="isLoadingList" class="card loading-card">
+        <div class="spinner"></div>
+        <p>Memuat data pelanggan...</p>
+      </div>
+
+      <template v-else>
+        <div class="cust-table-wrap">
+          <table class="cust-table">
+            <thead>
+              <tr>
+                <th scope="col">Pelanggan</th>
+                <th scope="col">Paket</th>
+                <th scope="col" class="t-right">Tagihan/bln</th>
+                <th scope="col" class="t-right">Saldo</th>
+                <th scope="col">{{ monthLabel }}</th>
+                <th scope="col" class="t-right">Tunggakan</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="c in filteredCustomers"
+                :key="c.id"
+                :class="{ 'is-selected': selected?.id === c.id, 'is-inactive': !c.is_active }"
+                @click="selectCustomer(c)"
+              >
+                <td>
+                  <button type="button" class="cust-name" @click.stop="selectCustomer(c)">
+                    <span class="cust-avatar">{{ initials(c.name) }}</span>
+                    <span class="cust-name__text">
+                      <span class="cust-name__main">{{ c.name }}</span>
+                      <span class="cust-name__sub">{{ c.phone || 'No HP -' }} · {{ joinShort(c.join_date) }}</span>
+                    </span>
+                  </button>
+                </td>
+                <td class="t-muted">{{ c.product_name || 'Tanpa paket' }}</td>
+                <td class="t-right num">{{ rp(c.custom_price) }}</td>
+                <td class="t-right num t-muted">{{ c.balance > 0 ? rp(c.balance) : '–' }}</td>
+                <td>
+                  <StatusBadge v-if="!c.is_active" variant="inactive" />
+                  <StatusBadge v-else-if="billingOf(c).currentStatus" :variant="billingOf(c).currentStatus" />
+                  <span v-else class="badge-muted">Belum terbit</span>
+                </td>
+                <td class="t-right num" :class="billingOf(c).debt > 0 ? 't-debt' : 't-none'">
+                  {{ billingOf(c).debt > 0 ? rp(billingOf(c).debt) : '–' }}
+                  <span v-if="billingOf(c).openCount > 1" class="t-sub">{{ billingOf(c).openCount }} bln</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-if="filteredCustomers.length === 0" class="empty-state">Tidak ada pelanggan yang cocok.</p>
+          <div v-else class="cust-foot">Menampilkan {{ filteredCustomers.length }} dari {{ customers.length }} pelanggan</div>
         </div>
-      </div>
 
-      <p v-if="filteredCustomers.length === 0" class="empty-state">Tidak ada pelanggan yang cocok.</p>
-    </template>
+        <!-- Kartu untuk layar kecil -->
+        <div class="cust-cards">
+          <button
+            v-for="c in filteredCustomers"
+            :key="c.id"
+            type="button"
+            class="cust-card"
+            @click="selectCustomer(c)"
+          >
+            <span class="cust-avatar">{{ initials(c.name) }}</span>
+            <span class="cust-card__text">
+              <span class="cust-name__main">{{ c.name }}</span>
+              <span class="cust-name__sub">{{ c.product_name || 'Tanpa paket' }} · {{ rp(c.custom_price) }}</span>
+            </span>
+            <span class="cust-card__end">
+              <StatusBadge v-if="!c.is_active" variant="inactive" />
+              <StatusBadge v-else-if="billingOf(c).currentStatus" :variant="billingOf(c).currentStatus" />
+              <span v-if="billingOf(c).debt > 0" class="num t-debt">{{ rp(billingOf(c).debt) }}</span>
+            </span>
+          </button>
+          <p v-if="filteredCustomers.length === 0" class="empty-state">Tidak ada pelanggan yang cocok.</p>
+        </div>
+      </template>
+    </section>
+
+    <aside v-if="selected && isWide" class="cust-detail" aria-label="Detail pelanggan">
+      <button type="button" class="cust-detail__close" aria-label="Tutup detail" @click="selected = null">
+        <PhX size="14" weight="bold" />
+      </button>
+      <CustomerDetail
+        :customer="selected"
+        :billing="billingOf(selected)"
+        :history="history"
+        :loading-history="loadingHistory"
+        @edit="openEdit"
+      />
+    </aside>
+
+    <SheetModal v-if="!isWide" :model-value="!!selected" title="Detail pelanggan" @update:model-value="v => { if (!v) selected = null }">
+      <CustomerDetail
+        v-if="selected"
+        :customer="selected"
+        :billing="billingOf(selected)"
+        :history="history"
+        :loading-history="loadingHistory"
+        @edit="c => { selected = null; openEdit(c) }"
+      />
+    </SheetModal>
 
     <!-- ── Tambah Pelanggan ── -->
     <SheetModal v-model="isAddOpen" title="Tambah Pelanggan" subtitle="Isi data pelanggan baru">
@@ -375,121 +546,203 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.customer-toolbar {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  margin-bottom: 18px;
-  flex-wrap: wrap;
+.num { font-variant-numeric: tabular-nums; }
+
+.cust-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
 }
 
-.customer-toolbar__search { order: 1; }
-.customer-toolbar__filters { order: 2; }
-.btn-add-customer { order: 3; }
+.cust-page--with-detail { grid-template-columns: minmax(0, 1fr) minmax(320px, 380px); }
 
-@media (max-width: 900px) {
-  .btn-add-customer { order: 2; }
+.cust-list { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
-  .customer-toolbar__filters {
-    order: 3;
-    flex-basis: 100%;
-  }
+.cust-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.cust-toolbar__search { flex: 1 1 260px; }
+
+.cust-select {
+  width: auto;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--color-card-border);
+  background: var(--color-card-bg);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-text-primary);
 }
 
-.btn-add-customer {
-  flex-shrink: 0;
+.btn-add {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 18px;
-  border-radius: var(--radius-pill);
-  background: var(--color-dark-surface);
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 10px;
+  background: var(--color-green);
   color: #FFFFFF;
-  border: none;
-  font-weight: 700;
   font-size: 13px;
-  cursor: pointer;
 }
 
-.customer-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
+.btn-add:hover { background: var(--color-green-hover); }
+
+.cust-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.cust-chip {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-card-border);
+  background: var(--color-card-bg);
+  color: var(--color-text-primary);
+  font-size: 13px;
+  font-weight: 600;
 }
 
-@media (max-width: 900px) {
-  .customer-grid { grid-template-columns: 1fr; }
+.cust-chip__count { opacity: .7; margin-left: 2px; }
+.cust-chip--on { background: var(--color-dark-surface); border-color: var(--color-dark-surface); color: #FFFFFF; }
 
-  .btn-add-customer {
-    width: 38px;
-    height: 38px;
-    padding: 0;
-    justify-content: center;
-    border-radius: 50%;
-  }
-
-  .btn-add-customer__label { display: none; }
-}
-
-.customer-card {
+.cust-table-wrap {
   background: var(--color-card-bg);
   border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card);
-  padding: 16px;
-  cursor: pointer;
-  box-shadow: var(--shadow-card);
-  transition: var(--transition-card-clickable);
+  border-radius: var(--radius-card-lg);
+  overflow-x: auto;
 }
 
-.customer-card:hover {
-  transform: translateY(-1px);
-  border-color: var(--color-green-tint-border);
+.cust-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+
+.cust-table th {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  background: #FAFAFB;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-card-border);
+  white-space: nowrap;
 }
 
-.customer-card__top {
+.cust-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-divider);
+  vertical-align: middle;
+}
+
+.cust-table tbody tr { cursor: pointer; transition: background .12s; }
+.cust-table tbody tr:hover { background: var(--color-surface); }
+.cust-table tbody tr.is-selected { background: var(--color-green-tint); }
+.cust-table tbody tr.is-inactive .cust-name__main { color: var(--color-text-secondary); }
+.cust-table tbody tr:last-child td { border-bottom: 0; }
+
+.t-right { text-align: right !important; }
+.t-muted { color: var(--color-text-tertiary); }
+.t-debt { color: var(--color-red); font-weight: 700; }
+.t-none { color: var(--color-text-secondary); }
+.t-sub { display: block; font-size: 11px; font-weight: 500; color: var(--color-text-secondary); }
+
+.cust-name {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  text-align: left;
+  font-weight: 400;
+  color: inherit;
 }
 
-.customer-card__avatar {
-  width: 38px;
-  height: 38px;
+.cust-avatar {
+  width: 34px;
+  height: 34px;
   border-radius: 10px;
-  background: var(--color-green-tint);
-  color: var(--color-green);
+  background: var(--color-chip-bg);
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  font-weight: 700;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: 700;
-  font-size: 14px;
   flex-shrink: 0;
 }
 
-.customer-card__info { flex: 1; min-width: 0; }
-.customer-card__name { font-size: 14px; font-weight: 700; color: var(--color-text-primary); }
-.customer-card__phone { font-size: 12px; color: var(--color-text-secondary); margin-top: 2px; }
+.is-selected .cust-avatar { background: var(--color-green); color: #FFFFFF; }
 
-.customer-card__footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 12px;
-  padding-top: 12px;
+.cust-name__text { display: flex; flex-direction: column; min-width: 0; }
+.cust-name__main { font-weight: 600; font-size: 14px; color: var(--color-text-primary); }
+.cust-name__sub { font-size: 12px; color: var(--color-text-secondary); }
+
+.badge-muted {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--color-chip-bg);
+  color: var(--color-chip-text);
+  white-space: nowrap;
+}
+
+.cust-foot {
+  padding: 12px 16px;
   border-top: 1px solid var(--color-divider);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--color-text-secondary);
 }
 
-.customer-card__balance {
-  flex-shrink: 0;
-  font-weight: 700;
-  color: var(--color-green);
-  background: var(--color-green-tint);
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  font-size: 11px;
+.cust-cards { display: none; flex-direction: column; gap: 8px; }
+
+.cust-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--color-card-border);
+  background: var(--color-card-bg);
+  text-align: left;
+  font-weight: 400;
+  color: inherit;
+}
+
+.cust-card__text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.cust-card__end { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; font-size: 13px; }
+
+.cust-detail {
+  position: sticky;
+  top: 0;
+  background: var(--color-card-bg);
+  border: 1px solid var(--color-card-border);
+  border-radius: var(--radius-card-lg);
+  padding: 20px;
+}
+
+.cust-detail__close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--color-chip-bg);
+  color: var(--color-text-tertiary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cust-detail :deep(.cd__head) { padding-right: 28px; }
+
+@media (max-width: 768px) {
+  .cust-table-wrap { display: none; }
+  .cust-cards { display: flex; }
+  .cust-select { flex: 1 1 140px; }
+  .btn-add { flex: 1 1 100%; justify-content: center; }
 }
 
 .empty-state {
