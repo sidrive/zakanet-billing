@@ -1,4 +1,5 @@
 import { ref } from "vue"
+import { toMonthKey } from "@/utils/date"
 import {
   getMonthSummary,
   getIspSettlementDetails,
@@ -15,7 +16,7 @@ export function useReports() {
   const reportData = ref(null)
   const settlementData = ref(null)
   const detailRows = ref([])
-  const selectedMonth = ref(new Date().toISOString().slice(0, 7))
+  const selectedMonth = ref(toMonthKey())
 
   const loadReports = async (month) => {
     loading.value = true

@@ -25,10 +25,12 @@ body {
 .layout {
   display: flex;
   height: 100vh;
+  height: 100dvh;
 }
 
 .main {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden; /* Mencegah scroll double */
@@ -36,77 +38,71 @@ body {
 
 /* 3. SIDEBAR (DESKTOP) */
 .sidebar {
-  width: 280px;
-  background: white;
-  border-right: 1px solid var(--border);
+  width: 252px;
+  flex-shrink: 0;
+  background: var(--color-card-bg);
+  border-right: 1px solid var(--color-card-border);
   display: flex;
   flex-direction: column;
-  padding: 24px;
-}
-
-.logo-wrapper {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 40px;
+  gap: 16px;
+  padding: 20px 14px 16px;
 }
 
 .logo-icon {
-  background: var(--primary);
-  color: white;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
+  background: var(--color-green);
+  color: #FFFFFF;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
   font-weight: 800;
+  font-size: 14px;
+  flex-shrink: 0;
 }
 
-.logo-text {
-  font-size: 20px;
-  font-weight: 800;
-  letter-spacing: -0.5px;
-}
-
-.nav-menu { flex: 1; }
+.nav-menu { flex: 1; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
 
 .nav-item {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 16px;
-  color: var(--text-muted);
+  height: 38px;
+  padding: 0 10px;
+  color: var(--color-text-tertiary);
   text-decoration: none;
-  border-radius: var(--radius-md);
+  border-radius: 10px;
+  font-size: 14px;
   font-weight: 600;
-  margin-bottom: 4px;
-  transition: 0.2s;
+  transition: background .15s, color .15s;
 }
 
-.nav-item:hover { background: var(--bg-main); }
-.nav-item.router-link-active {
-  background: var(--primary-light);
-  color: var(--primary);
+.nav-item:hover { background: var(--color-surface); color: var(--color-text-primary); }
+.nav-item.is-active {
+  background: var(--color-green-tint);
+  color: var(--color-green-hover);
 }
 
 /* 4. TOPBAR */
 .topbar {
-  background: white;
-  height: 72px;
-  padding: 0 32px;
+  background: var(--color-card-bg);
+  height: 68px;
+  flex-shrink: 0;
+  padding: 0 28px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid var(--border);
+  gap: 12px;
+  border-bottom: 1px solid var(--color-card-border);
 }
 
-.page-title { font-size: 18px; font-weight: 700; }
+.page-title { font-size: 19px; font-weight: 800; line-height: 1.2; color: var(--color-text-primary); }
 
 /* 5. CONTENT AREA */
 .content {
   flex: 1;
-  padding: 32px;
+  padding: 24px 28px 32px;
   overflow-y: auto;
 }
 
@@ -179,37 +175,50 @@ button {
 /* 8. MOBILE RESPONSIVE (Bottom Nav) */
 .bottom-nav { display: none; }
 
+/* Tablet: sidebar jadi rail ikon supaya konten (tabel) punya ruang */
+@media (max-width: 1024px) {
+  .sidebar { width: 72px; padding: 16px 12px; align-items: center; }
+  .nav-menu { width: 100%; }
+  .nav-item { justify-content: center; padding: 0; height: 42px; }
+  .nav-item span { display: none; }
+  .content { padding: 20px; }
+}
+
 @media (max-width: 768px) {
   .sidebar { display: none; }
-  .topbar { padding: 0 20px; height: 60px; }
-  .content { padding: 20px 16px 100px 16px; }
+  .topbar { padding: 0 16px; height: 58px; }
+  .page-title { font-size: 17px; }
+  .content { padding: 16px 16px calc(96px + env(safe-area-inset-bottom)); }
 
   .bottom-nav {
-    display: flex;
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
     position: fixed;
     bottom: 0; left: 0; right: 0;
-    height: 70px;
-    background: white;
-    border-top: 1px solid var(--border);
-    justify-content: space-around;
-    align-items: center;
+    height: calc(64px + env(safe-area-inset-bottom));
+    background: rgba(255, 255, 255, .96);
+    backdrop-filter: blur(10px);
+    border-top: 1px solid var(--color-card-border);
     padding-bottom: env(safe-area-inset-bottom);
     z-index: 100;
-    box-shadow: 0 -4px 12px rgba(0,0,0,0.05);
   }
 
   .bnav-item {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 4px;
+    justify-content: center;
+    gap: 3px;
     text-decoration: none;
-    color: var(--text-muted);
-    font-size: 10px;
+    color: var(--color-text-secondary);
+    font-size: 11px;
     font-weight: 600;
+    cursor: pointer;
   }
 
-  .bnav-item.router-link-active { color: var(--primary); }
+  .bnav-icon { padding: 3px 14px; border-radius: 99px; box-sizing: content-box; transition: background .15s; }
+  .bnav-item.is-active { color: var(--color-green-hover); }
+  .bnav-item.is-active .bnav-icon { background: var(--color-green-tint); }
 }
 
 /* Utilities */

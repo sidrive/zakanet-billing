@@ -4,7 +4,12 @@ import { useDashboard } from "../composables/useDashboard"
 import { checkAndAutoDraw } from "@/services/promoService"
 import StatusBadge from "@/components/StatusBadge.vue"
 import SheetModal from "@/components/SheetModal.vue"
-import { PhCheckSquare, PhSquare, PhInfo, PhCaretRight, PhWallet } from "@phosphor-icons/vue"
+import {
+  PhCheckSquare, PhSquare, PhInfo, PhCaretRight, PhWallet, PhUserPlus, PhReceipt,
+  PhCalculator, PhPrinter, PhWhatsappLogo, PhArrowDownLeft
+} from "@phosphor-icons/vue"
+import { getMonthlyTrend } from "@/services/reportService"
+import { toMonthKey, toDateKey, formatMonthId } from "@/utils/date"
 import { addExpense, markExpenseAsPaid } from "@/services/expenseService"
 import { recordPayablePayment } from "@/services/payableService"
 import { useToast } from "@/composables/useToast"
@@ -12,8 +17,18 @@ import { useToast } from "@/composables/useToast"
 const { showToast } = useToast()
 const { summary, unpaidList, loading, error, loadDashboard, recentPayments, ensureMonthlyInvoices } = useDashboard()
 
-const currentMonth = new Date().toISOString().slice(0, 7)
-const todayLabel = new Date().toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" })
+const currentMonth = toMonthKey()
+const now = new Date()
+const todayLabel = now.toLocaleDateString("id-ID", { weekday: "long", day: "numeric", month: "long", year: "numeric" })
+const periodLabel = formatMonthId(currentMonth)
+const monthShort = now.toLocaleDateString("id-ID", { month: "long" })
+const greeting = (() => {
+  const h = now.getHours()
+  if (h < 11) return "Selamat pagi"
+  if (h < 15) return "Selamat siang"
+  if (h < 18) return "Selamat sore"
+  return "Selamat malam"
+})()
 
 const formatRupiah = (val) => {
   const num = Number(val)
@@ -35,7 +50,55 @@ const formatDate = (timestamp) => {
   return date.toLocaleDateString("id-ID")
 }
 
-const initials = (name) => (name || "?").charAt(0).toUpperCase()
+const initials = (name = "") =>
+  name.split(" ").filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?"
+
+const formatDateTime = (timestamp) => {
+  if (!timestamp) return "-"
+  const date = typeof timestamp.toDate === "function" ? timestamp.toDate()
+    : timestamp?.seconds ? new Date(timestamp.seconds * 1000) : new Date(timestamp)
+  if (isNaN(date.getTime())) return "-"
+  const sameDay = date.toDateString() === new Date().toDateString()
+  const time = date.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })
+  return sameDay ? `Hari ini ${time}` : `${date.toLocaleDateString("id-ID", { day: "numeric", month: "short" })} ${time}`
+}
+
+// Nomor HP lokal (08…) → wa.me/628…
+const waLink = (phone) => {
+  const digits = String(phone || "").replace(/\D/g, "")
+  if (digits.length < 8) return ""
+  const intl = digits.startsWith("0") ? "62" + digits.slice(1) : digits
+  return `https://wa.me/${intl}`
+}
+
+const collectionRate = computed(() => {
+  const s = summary.value
+  return s?.totalBillableAmount > 0 ? Math.round((s.totalRevenue / s.totalBillableAmount) * 100) : 0
+})
+
+// ── Perlu ditagih: tunggakan terbesar di atas ──────────────
+const DUE_LIMIT = 6
+const showAllDues = ref(false)
+const sortedUnpaid = computed(() =>
+  [...unpaidList.value].sort((a, b) => (b.total_outstanding || 0) - (a.total_outstanding || 0))
+)
+const visibleUnpaid = computed(() => showAllDues.value ? sortedUnpaid.value : sortedUnpaid.value.slice(0, DUE_LIMIT))
+
+// ── Tren 6 bulan (memakai getMonthlyTrend dari Laporan) ────
+const trend = ref(null)
+const trendError = ref(false)
+async function loadTrend() {
+  try {
+    const t = await getMonthlyTrend()
+    trend.value = { data: t.data.slice(-6), labels: t.labels.slice(-6).map(l => l.split(" ")[0]) }
+  } catch (err) {
+    console.error("Gagal memuat tren:", err)
+    trendError.value = true
+  }
+}
+const trendMax = computed(() => Math.max(1, ...(trend.value?.data || [0])))
+const barHeight = (v) => `${Math.max(4, Math.round((v / trendMax.value) * 100))}%`
+const toJuta = (v) => (v / 1e6).toLocaleString("id-ID", { maximumFractionDigits: 1 })
 
 // State & Logic Kalkulator Pembayaran ISP
 const isModalOpen = ref(false)
@@ -46,6 +109,7 @@ const selectedExpenses = ref([])
 const selectedPayables = ref([])
 
 onMounted(async () => {
+  loadTrend()
   try {
     await loadDashboard(currentMonth)
   } catch (err) {
@@ -167,7 +231,7 @@ const processSettlement = async () => {
         category: "Setoran Bagi Hasil ISP",
         description: `Bagi hasil omzet 50% bulan ${currentMonth}`,
         amount: summary.value.baseIspShare,
-        date: new Date().toISOString().slice(0, 10),
+        date: toDateKey(),
         payment_method: "Transfer",
         is_isp_bill: true,
         is_paid: true, // sudah lunas saat dicatat -- jangan sampai muncul lagi sebagai belum dibayar
@@ -207,15 +271,28 @@ const processSettlement = async () => {
 
 <template>
   <div class="dashboard-page">
-    <div class="dashboard-greeting">
-      <div class="dashboard-greeting__hello">Halo, Admin 👋</div>
-      <div class="dashboard-greeting__date">{{ todayLabel }}</div>
-    </div>
+    <header class="db-head">
+      <div>
+        <h1 class="db-head__hello">{{ greeting }}, Admin</h1>
+        <p class="db-head__sub">Periode {{ periodLabel }} · {{ todayLabel }}</p>
+      </div>
+      <nav class="db-quick" aria-label="Aksi cepat">
+        <router-link to="/payments" class="db-quick__btn db-quick__btn--primary">
+          <PhWallet size="16" weight="bold" /> Terima pembayaran
+        </router-link>
+        <router-link to="/customers" class="db-quick__btn">
+          <PhUserPlus size="16" weight="bold" /> Pelanggan
+        </router-link>
+        <router-link to="/expenses" class="db-quick__btn">
+          <PhReceipt size="16" weight="bold" /> Catat pengeluaran
+        </router-link>
+      </nav>
+    </header>
 
     <div v-if="!summary && error" class="card loading-card">
-      <p style="color: var(--color-red); font-weight: 700; margin-bottom: 6px;">Gagal Memuat Dashboard</p>
-      <p style="font-size: 13px; color: var(--color-text-secondary); margin-bottom: 12px;">{{ error }}</p>
-      <button type="button" class="btn-primary" style="padding: 8px 16px; border-radius: var(--radius-card);" @click="retryLoad">Coba Lagi</button>
+      <p class="db-error-title">Gagal memuat dashboard</p>
+      <p class="db-error-text">{{ error }}</p>
+      <button type="button" class="db-quick__btn" @click="retryLoad">Coba lagi</button>
     </div>
 
     <div v-else-if="!summary" class="card loading-card">
@@ -225,98 +302,154 @@ const processSettlement = async () => {
 
     <div v-else class="dashboard-content animate-fade-in">
 
-      <div class="stats-main-grid">
-        <div class="stat-card stat-card--dark">
-          <p class="stat-card__label">Pendapatan Bulan Ini</p>
-          <h2 class="stat-card__value">Rp {{ formatRupiah(summary.totalRevenue) }}</h2>
+      <!-- KPI -->
+      <div class="db-kpis">
+        <div class="db-kpi db-kpi--dark">
+          <span class="db-kpi__label">Pendapatan tagihan</span>
+          <span class="db-kpi__value num">Rp {{ formatRupiah(summary.totalRevenue) }}</span>
+          <span class="db-kpi__hint">{{ collectionRate }}% dari tagihan {{ monthShort }}</span>
         </div>
-        <div class="stat-card">
-          <p class="stat-card__label">Kewajiban Bulan Ini ke Pusat</p>
-          <h2 class="stat-card__value stat-card__value--red">Rp {{ formatRupiah(summary.ispObligation) }}</h2>
-          <p class="stat-card__sublabel">50% omzet (Rp {{ formatRupiah(summary.baseIspShare) }}) + Jasa Teknisi (Rp {{ formatRupiah(summary.totalIspBillExpensesMonth) }})</p>
+        <div class="db-kpi">
+          <span class="db-kpi__label">Piutang pelanggan</span>
+          <span class="db-kpi__value num is-red">Rp {{ formatRupiah(summary.totalOutstandingAll) }}</span>
+          <span class="db-kpi__hint">{{ summary.debtorCount }} pelanggan · semua bulan</span>
         </div>
-        <div class="stat-card">
-          <p class="stat-card__label">Hutang Material / Barang</p>
-          <h2 class="stat-card__value stat-card__value--red">Rp {{ formatRupiah(summary.totalUnpaidPayables) }}</h2>
-          <p class="stat-card__sublabel">Sisa hutang barang ke supplier/pusat</p>
+        <div class="db-kpi">
+          <span class="db-kpi__label">Wajib setor ISP Pusat</span>
+          <span class="db-kpi__value num">Rp {{ formatRupiah(summary.ispObligation) }}</span>
+          <span class="db-kpi__hint">Bagi hasil + jasa teknisi</span>
         </div>
-      </div>
-
-      <div class="grand-total-banner grand-total-banner--clickable" @click="openModal">
-        <div class="grand-total-banner__left">
-          <span>Grand Total Wajib Dibayar ke ISP Pusat:</span>
-        </div>
-        <div class="grand-total-banner__right">
-          <strong>Rp {{ formatRupiah(summary.grandTotalIspObligation) }}</strong>
-          <span class="banner-action-tag">
-            Rincian <PhCaretRight size="12" weight="bold" />
-          </span>
+        <div class="db-kpi">
+          <span class="db-kpi__label">Hutang material</span>
+          <span class="db-kpi__value num">Rp {{ formatRupiah(summary.totalUnpaidPayables) }}</span>
+          <span class="db-kpi__hint">{{ summary.unpaidPayableList?.length || 0 }} tagihan supplier aktif</span>
         </div>
       </div>
 
-      <div class="piutang-banner">
-        <span>Piutang Aktif (Tagihan Pelanggan Belum Lunas):</span>
-        <strong>Rp {{ formatRupiah(summary.totalOutstandingAll) }}</strong>
-      </div>
-
-      <div class="mini-stats-grid">
-        <div class="mini-stat">
-          <div class="mini-stat__value mini-stat__value--green">{{ summary.paidCount }}</div>
-          <div class="mini-stat__label">Lunas</div>
-        </div>
-        <div class="mini-stat">
-          <div class="mini-stat__value mini-stat__value--orange">{{ summary.partialCount }}</div>
-          <div class="mini-stat__label">Partial</div>
-        </div>
-        <div class="mini-stat">
-          <div class="mini-stat__value mini-stat__value--red">{{ summary.unpaidCount }}</div>
-          <div class="mini-stat__label">Belum Bayar</div>
-        </div>
-      </div>
-
-      <div class="dashboard-main-grid">
-
-        <div class="dashboard-section">
-          <div class="dashboard-section__header">
-            <h4 class="dashboard-section__title">Perlu Ditagih</h4>
-            <span class="dashboard-section__count">{{ unpaidList.length }} pelanggan</span>
+      <!-- Penagihan + tren -->
+      <div class="db-row">
+        <section class="db-card">
+          <div class="db-card__head">
+            <h2 class="db-card__title">Penagihan {{ monthShort }}</h2>
+            <span class="db-big num">{{ collectionRate }}%</span>
           </div>
+          <div class="db-meter" role="img" :aria-label="`Lunas ${summary.paidCount}, partial ${summary.partialCount}, belum bayar ${summary.unpaidCount}`">
+            <span class="db-meter__seg is-paid" :style="{ flexGrow: summary.paidCount }"></span>
+            <span class="db-meter__seg is-partial" :style="{ flexGrow: summary.partialCount }"></span>
+            <span class="db-meter__seg is-unpaid" :style="{ flexGrow: summary.unpaidCount }"></span>
+          </div>
+          <p class="db-muted num">Rp {{ formatRupiah(summary.totalRevenue) }} tertagih dari Rp {{ formatRupiah(summary.totalBillableAmount) }}</p>
+          <div class="db-counts">
+            <div><span class="dot is-paid"></span><b class="num">{{ summary.paidCount }}</b> Lunas</div>
+            <div><span class="dot is-partial"></span><b class="num">{{ summary.partialCount }}</b> Partial</div>
+            <div><span class="dot is-unpaid"></span><b class="num">{{ summary.unpaidCount }}</b> Belum Bayar</div>
+          </div>
+          <p class="db-muted">dari {{ summary.totalInvoice }} tagihan bulan ini</p>
+        </section>
 
-          <div v-if="unpaidList.length" class="unpaid-list">
-            <div v-for="item in unpaidList" :key="item.id" class="unpaid-row">
-              <div class="unpaid-row__avatar">{{ initials(item.customer_name) }}</div>
-              <div class="unpaid-row__info">
-                <div class="unpaid-row__name">{{ item.customer_name }}</div>
-                <div class="unpaid-row__amount">
-                  Rp {{ formatRupiah(item.total_outstanding) }} tertunggak
-                  <template v-if="item.status === 'partial'"> (dari Rp {{ formatRupiah(item.amount) }})</template>
-                </div>
-              </div>
-              <StatusBadge :variant="item.status === 'unpaid' ? 'unpaid' : 'partial'" />
+        <section class="db-card db-card--trend">
+          <div class="db-card__head">
+            <h2 class="db-card__title">Pendapatan tagihan, 6 bulan</h2>
+            <span class="db-muted">juta rupiah</span>
+          </div>
+          <div v-if="trend" class="db-bars">
+            <div v-for="(v, i) in trend.data" :key="i" class="db-bars__col" :class="{ 'is-current': i === trend.data.length - 1 }">
+              <span class="db-bars__val num">{{ toJuta(v) }}</span>
+              <span class="db-bars__bar" :style="{ height: barHeight(v) }"></span>
+              <span class="db-bars__label">{{ trend.labels[i] }}</span>
             </div>
           </div>
+          <div v-else-if="trendError" class="db-muted db-empty">Tren tidak dapat dimuat.</div>
+          <div v-else class="db-muted db-empty">Memuat tren…</div>
+        </section>
+
+        <section class="db-card db-card--isp">
+          <div class="db-card__head">
+            <h2 class="db-card__title">Kewajiban ke ISP Pusat</h2>
+            <span v-if="summary.isIspSharePaid" class="db-pill db-pill--green">Bagi hasil sudah disetor</span>
+          </div>
+          <dl class="db-facts num">
+            <div><dt>Bagi hasil 50% omzet</dt><dd>Rp {{ formatRupiah(summary.baseIspShare) }}</dd></div>
+            <div><dt>Jasa teknisi / biaya pusat</dt><dd>Rp {{ formatRupiah(summary.totalIspBillExpensesMonth) }}</dd></div>
+            <div class="is-total"><dt>Setoran bulan ini</dt><dd>Rp {{ formatRupiah(summary.ispObligation) }}</dd></div>
+            <div><dt>Sisa hutang material</dt><dd>Rp {{ formatRupiah(summary.totalUnpaidPayables) }}</dd></div>
+          </dl>
+          <div class="db-grand">
+            <span>Grand total wajib bayar</span>
+            <b class="num">Rp {{ formatRupiah(summary.grandTotalIspObligation) }}</b>
+          </div>
+          <div class="db-card__actions">
+            <button type="button" class="db-btn db-btn--dark" @click="openModal">
+              <PhCalculator size="16" weight="bold" /> Rincian &amp; bayar
+            </button>
+            <router-link :to="{ path: '/reports', query: { tab: 'settlement' } }" class="db-btn">
+              <PhPrinter size="16" weight="bold" /> Nota setoran
+            </router-link>
+          </div>
+        </section>
+      </div>
+
+      <!-- Perlu ditagih + aktivitas -->
+      <div class="db-row db-row--2">
+        <section class="db-card db-card--flush">
+          <div class="db-card__head db-pad">
+            <h2 class="db-card__title">Perlu ditagih <span class="db-count num">{{ unpaidList.length }}</span></h2>
+            <router-link :to="{ path: '/customers', query: { filter: 'debt' } }" class="db-link">
+              Semua penunggak <PhCaretRight size="12" weight="bold" />
+            </router-link>
+          </div>
+
+          <ul v-if="sortedUnpaid.length" class="db-dues">
+            <li v-for="item in visibleUnpaid" :key="item.id" class="db-due">
+              <span class="db-avatar">{{ initials(item.customer_name) }}</span>
+              <span class="db-due__info">
+                <span class="db-due__name">{{ item.customer_name }}</span>
+                <span class="db-due__sub">{{ item.product_name || 'Tanpa paket' }}<template v-if="item.open_count > 1"> · {{ item.open_count }} bulan</template></span>
+              </span>
+              <StatusBadge :variant="item.status === 'unpaid' ? 'unpaid' : 'partial'" class="db-due__badge" />
+              <span class="db-due__amt num">Rp {{ formatRupiah(item.total_outstanding) }}</span>
+              <span class="db-due__acts">
+                <a
+                  v-if="waLink(item.phone)"
+                  :href="waLink(item.phone)"
+                  target="_blank"
+                  rel="noopener"
+                  class="db-icon-btn"
+                  :aria-label="`Chat WhatsApp ${item.customer_name}`"
+                ><PhWhatsappLogo size="16" weight="bold" /></a>
+                <router-link :to="{ path: '/payments', query: { customer: item.customer_id } }" class="db-btn db-btn--sm">Bayar</router-link>
+              </span>
+            </li>
+          </ul>
           <div v-else class="empty-box">
-            <span>🎉</span>
-            <p>Semua pelanggan sudah lunas bulan ini!</p>
+            <p>Semua pelanggan sudah lunas bulan ini.</p>
           </div>
-        </div>
+          <button
+            v-if="sortedUnpaid.length > DUE_LIMIT"
+            type="button"
+            class="db-more"
+            @click="showAllDues = !showAllDues"
+          >{{ showAllDues ? 'Tampilkan lebih sedikit' : `Tampilkan ${sortedUnpaid.length - DUE_LIMIT} lagi` }}</button>
+        </section>
 
-        <div class="dashboard-section">
-          <h4 class="dashboard-section__title mb-16">Aktivitas Terbaru</h4>
-          <div v-if="recentPayments.length" class="activity-list">
-            <div v-for="item in recentPayments" :key="item.id" class="activity-row">
-              <div class="activity-row__text">
-                <strong>{{ item.name || 'User' }}</strong>
-                bayar <span class="text-green">Rp {{ formatRupiah(item.amount) }}</span>
-              </div>
-              <div class="activity-row__time">{{ formatDate(item.created_at) }}</div>
-            </div>
+        <section class="db-card">
+          <div class="db-card__head">
+            <h2 class="db-card__title">Pembayaran terbaru</h2>
           </div>
+          <ul v-if="recentPayments.length" class="db-acts">
+            <li v-for="item in recentPayments" :key="item.id">
+              <span class="db-acts__icon"><PhArrowDownLeft size="14" weight="bold" /></span>
+              <span class="db-acts__text">
+                <b>{{ item.name || 'Pelanggan' }}</b>
+                <span class="db-muted">{{ formatDateTime(item.created_at) }}</span>
+              </span>
+              <span class="db-acts__amt num">+Rp {{ formatRupiah(item.amount) }}</span>
+            </li>
+          </ul>
           <div v-else class="empty-state-mini">
-            <p>Belum ada aktivitas hari ini</p>
+            <p>Belum ada pembayaran tercatat.</p>
           </div>
-        </div>
-
+        </section>
       </div>
 
       <!-- Modal Rincian & Kalkulator Pembayaran ISP -->
@@ -495,56 +628,168 @@ const processSettlement = async () => {
 </template>
 
 <style scoped>
+.num { font-variant-numeric: tabular-nums; }
+.is-red { color: var(--color-red); }
+.db-muted { font-size: 12px; color: var(--color-text-secondary); }
+.db-empty { padding: 40px 0; text-align: center; }
+.db-error-title { color: var(--color-red); font-weight: 700; }
+.db-error-text { font-size: 13px; color: var(--color-text-secondary); margin-bottom: 8px; }
+
+.dashboard-content { display: flex; flex-direction: column; gap: 16px; }
+
+/* ── Header ── */
+.db-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+.db-head__hello { font-size: 22px; font-weight: 800; color: var(--color-text-primary); margin: 0; }
+.db-head__sub { font-size: 13px; color: var(--color-text-secondary); margin: 2px 0 0; }
+.db-quick { display: flex; gap: 8px; flex-wrap: wrap; }
+.db-quick__btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 40px; padding: 0 14px; border-radius: 10px;
+  border: 1px solid var(--color-card-border); background: var(--color-card-bg);
+  color: var(--color-text-primary); font-size: 13px; font-weight: 700; text-decoration: none;
+}
+.db-quick__btn--primary { background: var(--color-green); border-color: var(--color-green); color: #FFFFFF; }
+.db-quick__btn--primary:hover { background: var(--color-green-hover); }
+
+/* ── KPI ── */
+.db-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.db-kpi {
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
+  padding: 16px 18px; border-radius: var(--radius-card-lg);
+  background: var(--color-card-bg); border: 1px solid var(--color-card-border);
+}
+.db-kpi__label { font-size: 13px; font-weight: 600; color: var(--color-text-secondary); }
+.db-kpi__value { font-size: 22px; font-weight: 800; color: var(--color-text-primary); }
+.db-kpi__value.is-red { color: var(--color-red); }
+.db-kpi__hint { font-size: 12px; color: var(--color-text-secondary); }
+.db-kpi--dark { background: var(--color-dark-surface); border-color: var(--color-dark-surface); }
+.db-kpi--dark .db-kpi__label, .db-kpi--dark .db-kpi__hint { color: var(--color-dark-surface-text); }
+.db-kpi--dark .db-kpi__value { color: #FFFFFF; }
+
+/* ── Cards ── */
+.db-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, 1fr); gap: 16px; align-items: stretch; }
+.db-row--2 { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; }
+.db-card {
+  background: var(--color-card-bg); border: 1px solid var(--color-card-border);
+  border-radius: var(--radius-card-lg); padding: 18px 20px;
+  display: flex; flex-direction: column; gap: 12px; min-width: 0;
+}
+.db-card--flush { padding: 0 0 6px; gap: 0; }
+.db-pad { padding: 18px 20px 10px; }
+.db-card__head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.db-card__title { font-size: 15px; font-weight: 700; color: var(--color-text-primary); margin: 0; display: flex; align-items: center; gap: 8px; }
+.db-count { font-size: 12px; font-weight: 700; background: var(--color-red-tint); color: var(--color-red); padding: 2px 8px; border-radius: var(--radius-pill); }
+.db-big { font-size: 26px; font-weight: 800; color: var(--color-green); }
+.db-card__actions { display: flex; gap: 8px; margin-top: auto; }
+.db-link { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; font-weight: 700; color: var(--color-green); text-decoration: none; }
+.db-pill { font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: var(--radius-pill); }
+.db-pill--green { background: var(--color-green-tint); color: var(--color-green-hover); }
+
+.db-btn {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 40px; padding: 0 12px; border-radius: 10px;
+  border: 1px solid var(--color-card-border); background: var(--color-card-bg);
+  color: var(--color-text-primary); font-size: 13px; font-weight: 700; text-decoration: none;
+}
+.db-btn--dark { background: var(--color-dark-surface); border-color: var(--color-dark-surface); color: #FFFFFF; }
+.db-btn--sm { flex: none; height: 32px; padding: 0 12px; background: var(--color-green); border-color: var(--color-green); color: #FFFFFF; font-size: 12px; }
+
+/* Penagihan */
+.db-meter { display: flex; gap: 3px; height: 12px; border-radius: 99px; overflow: hidden; background: var(--color-chip-bg); }
+.db-meter__seg { flex-basis: 0; min-width: 0; }
+.is-paid { background: var(--color-green); }
+.is-partial { background: var(--color-orange-icon); }
+.is-unpaid { background: var(--color-red); }
+.db-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; font-size: 12px; color: var(--color-text-secondary); }
+.db-counts div { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.db-counts b { font-size: 18px; color: var(--color-text-primary); }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+/* Tren */
+.db-bars { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; align-items: end; height: 170px; }
+.db-bars__col { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; height: 100%; }
+.db-bars__bar { width: 100%; max-width: 40px; border-radius: 8px 8px 3px 3px; background: #CDEFE2; }
+.db-bars__col.is-current .db-bars__bar { background: var(--color-green); }
+.db-bars__val { font-size: 11px; font-weight: 700; color: var(--color-text-tertiary); }
+.db-bars__label { font-size: 12px; color: var(--color-text-secondary); }
+
+/* ISP */
+.db-facts { display: flex; flex-direction: column; gap: 8px; margin: 0; font-size: 13px; }
+.db-facts div { display: flex; justify-content: space-between; gap: 12px; }
+.db-facts dt { color: var(--color-text-secondary); }
+.db-facts dd { margin: 0; font-weight: 700; color: var(--color-text-primary); }
+.db-facts .is-total { border-top: 1px solid var(--color-divider); padding-top: 8px; }
+.db-facts .is-total dt, .db-facts .is-total dd { color: var(--color-text-primary); font-weight: 800; }
+.db-grand {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 12px 14px; border-radius: 12px; background: var(--color-red-tint); color: var(--color-red);
+  font-size: 12px; font-weight: 700;
+}
+.db-grand b { font-size: 18px; }
+
+/* Perlu ditagih */
+.db-dues { list-style: none; margin: 0; padding: 0; }
+.db-due {
+  display: grid; grid-template-columns: 36px minmax(0, 1fr) auto auto auto; align-items: center; gap: 12px;
+  padding: 10px 20px; border-top: 1px solid var(--color-divider);
+}
+.db-avatar {
+  width: 36px; height: 36px; border-radius: 10px; background: var(--color-chip-bg); color: var(--color-text-tertiary);
+  font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center;
+}
+.db-due__info { display: flex; flex-direction: column; min-width: 0; }
+.db-due__name { font-weight: 600; font-size: 14px; color: var(--color-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-due__sub { font-size: 12px; color: var(--color-text-secondary); }
+.db-due__amt { font-weight: 800; color: var(--color-red); font-size: 14px; text-align: right; min-width: 92px; }
+.db-due__acts { display: flex; gap: 6px; align-items: center; }
+.db-icon-btn {
+  width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--color-card-border);
+  display: flex; align-items: center; justify-content: center; color: #128C4B;
+}
+.db-more {
+  margin: 6px 20px 8px; height: 36px; border-radius: 10px; background: var(--color-surface);
+  color: var(--color-text-primary); font-size: 13px; font-weight: 700; padding: 0;
+}
+
+/* Aktivitas */
+.db-acts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.db-acts li { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--color-divider); }
+.db-acts li:last-child { border-bottom: 0; }
+.db-acts__icon {
+  width: 30px; height: 30px; border-radius: 50%; background: var(--color-green-tint); color: var(--color-green);
+  display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.db-acts__text { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 13px; }
+.db-acts__text b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-acts__amt { font-weight: 800; color: var(--color-green); font-size: 13px; }
+
+@media (max-width: 1200px) {
+  .db-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .db-card--trend { grid-column: 1 / -1; order: 3; }
+  .db-bars { height: 140px; }
+}
+
+@media (max-width: 900px) {
+  .db-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .db-row, .db-row--2 { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 600px) {
+  .db-head__hello { font-size: 19px; }
+  .db-quick { width: 100%; }
+  .db-quick__btn { flex: 1 1 auto; justify-content: center; }
+  .db-quick__btn--primary { flex-basis: 100%; }
+  .db-kpis { gap: 8px; }
+  .db-kpi { padding: 12px 14px; }
+  .db-kpi__value { font-size: 17px; }
+  .db-due { grid-template-columns: 36px minmax(0, 1fr) auto; row-gap: 6px; padding: 10px 16px; }
+  .db-due__badge { display: none; }
+  .db-due__acts { grid-column: 2 / -1; justify-content: flex-end; }
+  .db-pad { padding: 16px 16px 8px; }
+  .db-counts b { font-size: 16px; }
+}
+
 .dashboard-page { padding: 0; }
-
-.dashboard-greeting { margin-bottom: 20px; }
-.dashboard-greeting__hello { font-size: 15px; font-weight: 700; color: var(--color-text-primary); }
-.dashboard-greeting__date { font-size: 13px; color: var(--color-text-secondary); margin-top: 2px; }
-
-/* --- Stats Grid System --- */
-.stats-main-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
-  gap: 14px;
-}
-
-.stat-card {
-  background: var(--color-card-bg);
-  border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card-lg);
-  padding: 20px;
-  box-shadow: var(--shadow-card);
-  transition: var(--transition-card);
-}
-
-.stat-card--dark {
-  background: var(--color-dark-surface);
-  border: none;
-}
-
-.stat-card__label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--color-text-secondary);
-}
-
-.stat-card--dark .stat-card__label { color: var(--color-dark-surface-text); }
-
-.stat-card__value {
-  font-size: 26px;
-  font-weight: 800;
-  margin-top: 10px;
-  color: var(--color-text-primary);
-}
-
-.stat-card--dark .stat-card__value { color: #FFFFFF; }
-.stat-card__value--red { color: var(--color-red); }
-
-.stat-card__sublabel {
-  font-size: 11px;
-  color: var(--color-text-secondary);
-  margin-top: 4px;
-}
 
 .calc-total-card {
   background: var(--color-dark-surface);
@@ -636,155 +881,6 @@ const processSettlement = async () => {
   border-radius: var(--radius-card);
   line-height: 1.4;
 }
-
-.grand-total-banner {
-  margin-top: 14px;
-  padding: 12px 18px;
-  border-radius: var(--radius-card);
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  color: #991b1b;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.grand-total-banner--clickable {
-  cursor: pointer;
-  user-select: none;
-  transition: all 0.2s ease;
-}
-
-.grand-total-banner--clickable:hover {
-  background: #fee2e2;
-  border-color: #fca5a5;
-  transform: translateY(-1px);
-}
-
-.grand-total-banner__right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.banner-action-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  background: #fca5a5;
-  color: #7f1d1d;
-  font-size: 11px;
-  padding: 3px 8px;
-  border-radius: var(--radius-pill);
-  font-weight: 700;
-}
-
-.piutang-banner {
-  margin-top: 10px;
-  padding: 12px 18px;
-  border-radius: var(--radius-card);
-  background: var(--color-orange-tint);
-  border: 1px solid #FED7AA;
-  color: var(--color-orange-text);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 13px;
-  font-weight: 700;
-}
-
-/* --- Mini status grid --- */
-.mini-stats-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-  margin-top: 16px;
-}
-
-.mini-stat {
-  background: var(--color-card-bg);
-  border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card);
-  padding: 12px;
-  text-align: center;
-  box-shadow: var(--shadow-card);
-  transition: var(--transition-card);
-}
-
-.mini-stat__value { font-size: 18px; font-weight: 800; }
-.mini-stat__value--green { color: var(--color-green); }
-.mini-stat__value--orange { color: var(--color-orange-text); }
-.mini-stat__value--red { color: var(--color-red); }
-.mini-stat__label { font-size: 10px; color: var(--color-text-secondary); font-weight: 600; margin-top: 2px; }
-
-/* --- Main grid: Perlu Ditagih | Aktivitas Terbaru --- */
-.dashboard-main-grid {
-  display: grid;
-  grid-template-columns: 1.8fr 1fr;
-  gap: 16px;
-  margin-top: 24px;
-}
-
-.dashboard-section__header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.dashboard-section__title { font-size: 15px; font-weight: 800; color: var(--color-text-primary); }
-.dashboard-section__count { font-size: 12px; font-weight: 700; color: var(--color-green); }
-
-.unpaid-row {
-  background: var(--color-card-bg);
-  border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card);
-  padding: 14px 16px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 8px;
-  box-shadow: var(--shadow-card);
-  transition: var(--transition-card);
-}
-
-.unpaid-row__avatar {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: var(--color-chip-bg);
-  color: var(--color-text-tertiary);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 700;
-  font-size: 14px;
-  flex-shrink: 0;
-}
-
-.unpaid-row__info { flex: 1; min-width: 0; }
-.unpaid-row__name { font-size: 14px; font-weight: 700; color: var(--color-text-primary); }
-.unpaid-row__amount { font-size: 12px; color: var(--color-text-secondary); margin-top: 2px; }
-
-.activity-list {
-  background: var(--color-card-bg);
-  border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-card);
-  padding: 4px 16px;
-  box-shadow: var(--shadow-card);
-  transition: var(--transition-card);
-}
-
-.activity-row {
-  padding: 12px 0;
-  border-bottom: 1px solid var(--color-divider);
-}
-
-.activity-row:last-child { border-bottom: none; }
-.activity-row__text { font-size: 13px; color: var(--color-text-primary); }
-.activity-row__time { font-size: 11px; color: var(--color-text-secondary); margin-top: 3px; }
 
 .calc-footer-actions {
   margin-top: 24px;
@@ -906,31 +1002,7 @@ const processSettlement = async () => {
   to { opacity: 1; transform: translateY(0); }
 }
 
-.mb-16 { margin-bottom: 16px; }
-
 /* --- Responsive --- */
-@media (max-width: 1024px) {
-  .dashboard-main-grid { grid-template-columns: 1fr; }
-}
-
-@media (max-width: 768px) {
-  .stats-main-grid {
-    display: flex;
-    overflow-x: auto;
-    gap: 10px;
-    margin: 0 -16px;
-    padding: 0 16px 4px;
-  }
-
-  .stat-card {
-    flex: 0 0 auto;
-    min-width: 150px;
-    padding: 16px;
-  }
-
-  .stat-card__value { font-size: 19px; margin-top: 8px; }
-}
-
 /* --- Kalkulator Modal Styles --- */
 .isp-calc-content {
   display: flex;
@@ -1113,5 +1185,4 @@ const processSettlement = async () => {
 .calc-footer-note svg {
   flex-shrink: 0;
   margin-top: 1px;
-}
-</style>
+}</style>

@@ -1,37 +1,49 @@
 <script setup>
 import { ref, computed, onMounted } from "vue"
+import { PhDiceFive, PhTrophy, PhCheckCircle, PhClock, PhDownloadSimple, PhMagnifyingGlass, PhInfo } from "@phosphor-icons/vue"
+import { toMonthKey } from "@/utils/date"
+import { downloadCsv } from "@/utils/csv"
+import { useToast } from "@/composables/useToast"
 import {
   getPromoSettings, updatePromoSettings,
   toggleAutoDraw, seedPromoHistory, drawWinners,
   getWinnersForMonth, getAllWinners, getEligibleQueue
 } from "../services/promoService"
 
+const { showToast } = useToast()
+
 // ── State ──────────────────────────────────────────────────
-const loading       = ref(true)
-const isDrawing     = ref(false)
-const settings      = ref(null)
+const loading        = ref(true)
+const loadError      = ref("")
+const isDrawing      = ref(false)
+const actionError    = ref("")
+const settings       = ref(null)
 const currentWinners = ref([])
 const eligibleQueue  = ref([])
 const allWinners     = ref([])
+const queueSearch    = ref("")
+const discountInput  = ref("")
+const isSavingSettings = ref(false)
 
-const currentMonth = new Date().toISOString().slice(0, 7)
+const currentMonth = toMonthKey()
 
 // ── Helpers ────────────────────────────────────────────────
-const formatRupiah = (val) =>
-  "Rp " + new Intl.NumberFormat("id-ID").format(val || 0)
+const formatRupiah = (val) => "Rp " + new Intl.NumberFormat("id-ID").format(val || 0)
 
 const monthLabel = (m) => {
   if (!m) return "-"
   const [y, mo] = m.split("-")
-  return new Date(Number(y), Number(mo) - 1)
-    .toLocaleDateString("id-ID", { month: "long", year: "numeric" })
+  return new Date(Number(y), Number(mo) - 1).toLocaleDateString("id-ID", { month: "long", year: "numeric" })
 }
 
 const formatJoinDate = (ts) => {
-  if (!ts) return "Pelanggan Lama"
+  if (!ts) return "Pelanggan lama"
   const d = ts.toDate ? ts.toDate() : new Date(ts)
-  return d.toLocaleDateString("id-ID", { month: "short", year: "numeric" })
+  return "sejak " + d.toLocaleDateString("id-ID", { month: "short", year: "numeric" })
 }
+
+const initials = (name = "") =>
+  name.split(" ").filter(Boolean).slice(0, 2).map(w => w[0]).join("").toUpperCase() || "?"
 
 // ── Computed ───────────────────────────────────────────────
 const historyGrouped = computed(() => {
@@ -42,16 +54,36 @@ const historyGrouped = computed(() => {
   })
   return Object.entries(groups)
     .sort(([a], [b]) => b.localeCompare(a))
-    .map(([month, winners]) => ({ month, winners }))
+    .map(([month, winners]) => ({
+      month,
+      winners,
+      batch: winners[0]?.batch ?? 0,
+      seeded: winners.every(w => w.seeded),
+      total: winners.reduce((a, w) => a + (Number(w.discount_amount) || 0), 0),
+    }))
 })
 
-const totalWinnersReal = computed(() =>
-  allWinners.value.filter(w => !w.seeded).length
-)
+const totalWinnersReal = computed(() => allWinners.value.filter(w => !w.seeded).length)
+const totalDiscountGiven = computed(() => allWinners.value.reduce((a, w) => a + (Number(w.discount_amount) || 0), 0))
 
 const isCurrentMonthDrawn = computed(() =>
   settings.value?.last_draw_month === currentMonth || currentWinners.value.length > 0
 )
+
+const currentBatch = computed(() => settings.value?.current_batch ?? 1)
+// Pemenang yang sudah keluar di batch berjalan (batch 1 ikut menghitung data historis batch 0,
+// sama seperti aturan eksklusi di promoService.getEligibleCustomers).
+const wonInBatch = computed(() => {
+  const batches = currentBatch.value <= 1 ? [0, 1] : [currentBatch.value]
+  return allWinners.value.filter(w => batches.includes(w.batch ?? 0)).length
+})
+const batchTotal = computed(() => wonInBatch.value + eligibleQueue.value.length)
+const batchPct = computed(() => batchTotal.value ? Math.round((wonInBatch.value / batchTotal.value) * 100) : 0)
+
+const filteredQueue = computed(() => {
+  const q = queueSearch.value.trim().toLowerCase()
+  return eligibleQueue.value.filter(c => !q || (c.name || "").toLowerCase().includes(q))
+})
 
 // ── Data loader ────────────────────────────────────────────
 async function loadAll() {
@@ -65,30 +97,67 @@ async function loadAll() {
   currentWinners.value = winners
   eligibleQueue.value  = queue
   allWinners.value     = history
+  discountInput.value  = s.discount_percent ?? 50
 }
 
 // ── Actions ────────────────────────────────────────────────
 async function handleToggleAutoDraw() {
+  actionError.value = ""
   const next = !settings.value.auto_draw_enabled
-  await toggleAutoDraw(next)
-  settings.value = { ...settings.value, auto_draw_enabled: next }
+  try {
+    await toggleAutoDraw(next)
+    settings.value = { ...settings.value, auto_draw_enabled: next }
+    showToast(next ? "Undian otomatis diaktifkan" : "Undian otomatis dimatikan")
+  } catch (err) {
+    actionError.value = err.message || "Gagal mengubah pengaturan"
+  }
 }
 
 async function handleManualDraw() {
+  if (isDrawing.value) return
+  if (!confirm(`Jalankan undian ${monthLabel(currentMonth)} sekarang? Diskon langsung dipotong ke tagihan pemenang.`)) return
+  actionError.value = ""
   isDrawing.value = true
   try {
-    await drawWinners(currentMonth)
+    const result = await drawWinners(currentMonth)
     await loadAll()
+    showToast(result.length ? `Undian selesai: ${result.length} pemenang` : "Tidak ada pelanggan yang memenuhi syarat")
+  } catch (err) {
+    console.error("Gagal menjalankan undian:", err)
+    actionError.value = err.message || "Gagal menjalankan undian"
   } finally {
     isDrawing.value = false
   }
 }
 
-async function handleUpdateDiscount(val) {
-  const num = Number(val)
-  if (!num || num <= 0 || num > 100) return
-  await updatePromoSettings({ discount_percent: num })
-  settings.value = { ...settings.value, discount_percent: num }
+const discountInvalid = computed(() => {
+  const num = Number(discountInput.value)
+  return !num || num <= 0 || num > 100
+})
+
+async function handleSaveDiscount() {
+  if (discountInvalid.value || isSavingSettings.value) return
+  const num = Number(discountInput.value)
+  isSavingSettings.value = true
+  actionError.value = ""
+  try {
+    await updatePromoSettings({ discount_percent: num })
+    settings.value = { ...settings.value, discount_percent: num }
+    showToast("Pengaturan promo disimpan")
+  } catch (err) {
+    actionError.value = err.message || "Gagal menyimpan pengaturan"
+  } finally {
+    isSavingSettings.value = false
+  }
+}
+
+function exportHistory() {
+  const rows = allWinners.value.map(w => [
+    w.month, w.customer_name, w.batch ?? 0, w.discount_percent ?? 50,
+    Number(w.discount_amount) || 0,
+    w.seeded ? "Data historis" : w.invoice_updated ? "Tagihan terpotong" : "Menunggu tagihan",
+  ])
+  downloadCsv("riwayat-pemenang-promo", ["Bulan", "Pemenang", "Batch", "Diskon (%)", "Nilai diskon (Rp)", "Status"], rows)
 }
 
 // ── Mount ──────────────────────────────────────────────────
@@ -96,6 +165,9 @@ onMounted(async () => {
   try {
     await seedPromoHistory() // idempoten — hanya berjalan sekali
     await loadAll()
+  } catch (err) {
+    console.error("Gagal memuat promo:", err)
+    loadError.value = err.message || "Gagal memuat data promo"
   } finally {
     loading.value = false
   }
@@ -103,551 +175,293 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="promo-page">
-
-    <!-- ── Loading ── -->
-    <div v-if="loading" class="card loading-card">
-      <div class="spinner"></div>
-      <p>Memuat data promo...</p>
-    </div>
+  <div class="pm">
+    <div v-if="loading" class="state"><div class="spinner"></div><p>Memuat data promo…</p></div>
+    <div v-else-if="loadError" class="state state--err">{{ loadError }}</div>
 
     <template v-else>
+      <p v-if="actionError" class="err" role="alert">{{ actionError }}</p>
 
-      <!-- ═══════════════════════════════════════════════════
-           HEADER
-      ════════════════════════════════════════════════════ -->
-      <div class="promo-header">
-        <div>
-          <h2 class="section-title">Promo Bulanan</h2>
-          <p class="section-subtitle">
-            Undian hadiah untuk pelanggan setia · Batch #{{ settings?.current_batch ?? 1 }} · {{ monthLabel(currentMonth) }}
-          </p>
-        </div>
-
-        <div class="header-controls">
-          <!-- Auto-Draw Toggle -->
-          <div class="toggle-row" @click="handleToggleAutoDraw">
-            <span class="toggle-label">Auto-Draw saat Login</span>
-            <div :class="['switch', settings?.auto_draw_enabled ? 'on' : 'off']">
-              <div class="switch-thumb"></div>
-            </div>
-          </div>
-
-          <!-- Manual Draw Button -->
-          <button
-            v-if="!isCurrentMonthDrawn"
-            class="btn-draw"
-            :class="{ 'btn-loading': isDrawing }"
-            :disabled="isDrawing"
-            @click="handleManualDraw"
-          >
-            <span v-if="!isDrawing">🎲 Jalankan Undian</span>
-            <span v-else class="loader-flex">
-              <div class="mini-spinner"></div> Mengundi...
-            </span>
-          </button>
-          <div v-else class="badge-done">✓ Sudah Diundi</div>
-        </div>
-      </div>
-
-      <!-- ═══════════════════════════════════════════════════
-           STAT CARDS
-      ════════════════════════════════════════════════════ -->
-      <div class="stat-row">
-        <div class="card stat-mini">
-          <p class="stat-mini-label">Batch Saat Ini</p>
-          <h3 class="stat-mini-value">#{{ settings?.current_batch ?? 1 }}</h3>
-        </div>
-        <div class="card stat-mini">
-          <p class="stat-mini-label">Dalam Antrian</p>
-          <h3 class="stat-mini-value">{{ eligibleQueue.length }}</h3>
-        </div>
-        <div class="card stat-mini">
-          <p class="stat-mini-label">Total Pemenang</p>
-          <h3 class="stat-mini-value">{{ totalWinnersReal }}</h3>
-        </div>
-        <div class="card stat-mini">
-          <p class="stat-mini-label">Nilai Diskon</p>
-          <h3 class="stat-mini-value green">{{ settings?.discount_percent ?? 50 }}%</h3>
-        </div>
-      </div>
-
-      <!-- ═══════════════════════════════════════════════════
-           PEMENANG BULAN INI
-      ════════════════════════════════════════════════════ -->
-      <p class="section-label mt-0">🏆 Pemenang {{ monthLabel(currentMonth) }}</p>
-
-      <!-- Winners exist -->
-      <div v-if="currentWinners.length" class="winners-grid">
-        <div
-          v-for="(w, idx) in currentWinners"
-          :key="w.id"
-          :class="['winner-card', idx === 0 ? 'winner-gold' : 'winner-silver']"
-        >
-          <div class="winner-trophy">{{ idx === 0 ? '🥇' : '🥈' }}</div>
-          <div class="winner-rank">Pemenang {{ idx + 1 }}</div>
-          <h2 class="winner-name">{{ w.customer_name }}</h2>
-          <div class="winner-discount">
-            <span class="discount-label">Diskon Invoice</span>
-            <span class="discount-value">{{ w.discount_percent ?? 50 }}%</span>
-            <span v-if="w.discount_amount > 0" class="discount-actual">
-              ≈ {{ formatRupiah(w.discount_amount) }}
-            </span>
-          </div>
-          <div class="winner-badges">
-            <span v-if="w.invoice_updated" class="winner-badge applied">
-              ✓ Invoice Terpotong
-            </span>
-            <span v-else-if="w.seeded" class="winner-badge applied">
-              ✓ Data Historis
-            </span>
-            <span v-else class="winner-badge pending">
-              ⏳ Menunggu Invoice
-            </span>
-          </div>
-        </div>
-
-        <!-- Placeholder jika hanya 1 pemenang -->
-        <div v-if="currentWinners.length < 2" class="winner-card winner-empty">
-          <div class="winner-trophy">🎰</div>
-          <p class="winner-empty-text">Tidak cukup pelanggan eligible untuk 2 pemenang</p>
-        </div>
-      </div>
-
-      <!-- No draw yet -->
-      <div v-else class="card no-draw-card">
-        <div class="no-draw-icon">🎁</div>
-        <h3 class="no-draw-title">Undian Belum Dijalankan</h3>
-        <p class="no-draw-sub">
-          {{ settings?.auto_draw_enabled
-            ? 'Auto-Draw aktif — akan berjalan otomatis saat admin login bulan ini'
-            : 'Auto-Draw nonaktif — tekan tombol "Jalankan Undian" untuk memulai' }}
-        </p>
-        <button
-          class="btn-draw-lg"
-          :class="{ 'btn-loading': isDrawing }"
-          :disabled="isDrawing"
-          @click="handleManualDraw"
-        >
-          <span v-if="!isDrawing">🎲 Jalankan Undian Sekarang</span>
-          <span v-else class="loader-flex"><div class="mini-spinner white"></div> Mengundi...</span>
-        </button>
-      </div>
-
-      <!-- ═══════════════════════════════════════════════════
-           MAIN GRID: ANTRIAN + RIWAYAT
-      ════════════════════════════════════════════════════ -->
-      <div class="main-grid">
-
-        <!-- ── Daftar Tunggu (Eligible Queue) ── -->
-        <div class="card no-padding">
-          <div class="card-header-table">
+      <div class="pm-top">
+        <!-- Undian bulan ini -->
+        <section class="hero">
+          <div class="hero__head">
             <div>
-              <h4 class="card-inner-title">Daftar Tunggu</h4>
-              <p class="card-inner-subtitle">Pelanggan eligible yang belum menang di batch ini</p>
+              <div class="hero__eyebrow">Undian {{ monthLabel(currentMonth) }}</div>
+              <h2 class="hero__title">
+                {{ currentWinners.length ? `${currentWinners.length} pemenang bulan ini` : isCurrentMonthDrawn ? 'Undian sudah dijalankan' : 'Undian belum dijalankan' }}
+              </h2>
             </div>
-            <span class="count-badge">{{ eligibleQueue.length }} pelanggan</span>
+            <span class="hero__status" :class="isCurrentMonthDrawn ? 'is-done' : 'is-wait'">
+              <PhCheckCircle v-if="isCurrentMonthDrawn" size="14" weight="bold" />
+              <PhClock v-else size="14" weight="bold" />
+              {{ isCurrentMonthDrawn ? 'Sudah diundi' : 'Menunggu' }}
+            </span>
           </div>
 
-          <div class="queue-list">
-            <div v-for="c in eligibleQueue" :key="c.id" class="queue-row">
-              <span class="queue-row__name">{{ c.name }}</span>
-              <span class="queue-row__meta">{{ c.product_name || 'Custom' }} · {{ formatJoinDate(c.join_date) }}</span>
+          <div v-if="currentWinners.length" class="winners">
+            <div v-for="(w, idx) in currentWinners" :key="w.id" class="winner">
+              <span class="winner__avatar">{{ initials(w.customer_name) }}</span>
+              <span class="winner__info">
+                <span class="winner__rank"><PhTrophy size="12" weight="fill" /> Pemenang {{ idx + 1 }}</span>
+                <span class="winner__name">{{ w.customer_name }}</span>
+                <span class="winner__disc">
+                  Diskon {{ w.discount_percent ?? 50 }}%<template v-if="w.discount_amount > 0"> · {{ formatRupiah(w.discount_amount) }}</template>
+                </span>
+              </span>
+              <span class="winner__state" :class="w.invoice_updated || w.seeded ? 'is-ok' : 'is-wait'">
+                {{ w.invoice_updated ? 'Tagihan terpotong' : w.seeded ? 'Data historis' : 'Menunggu tagihan' }}
+              </span>
             </div>
-            <div v-if="eligibleQueue.length === 0" class="empty-state">
-              <div class="empty-box">
-                <span class="empty-icon">🎉</span>
-                <p>Semua pelanggan sudah menang di batch ini!</p>
-                <p class="text-muted text-sm">Batch baru dimulai pada undian berikutnya</p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- ── Riwayat Pemenang ── -->
-        <div class="card no-padding">
-          <div class="card-header-table">
-            <div>
-              <h4 class="card-inner-title">Riwayat Pemenang</h4>
-              <p class="card-inner-subtitle">Semua pemenang undian sejak awal</p>
-            </div>
-            <span class="count-badge">{{ historyGrouped.length }} bulan</span>
+            <p v-if="currentWinners.length < 2" class="hero__note">Pelanggan yang memenuhi syarat tidak cukup untuk 2 pemenang.</p>
           </div>
 
-          <div class="history-scroll">
-            <div
-              v-for="group in historyGrouped"
-              :key="group.month"
-              class="history-group"
+          <div v-else class="hero__empty">
+            <p>
+              {{ settings?.auto_draw_enabled
+                ? 'Undian otomatis aktif — berjalan saat Dashboard dibuka di bulan ini.'
+                : 'Undian otomatis nonaktif — jalankan undian secara manual.' }}
+            </p>
+          </div>
+
+          <div class="hero__actions">
+            <button
+              v-if="!isCurrentMonthDrawn"
+              type="button"
+              class="btn-light"
+              :disabled="isDrawing || !eligibleQueue.length"
+              @click="handleManualDraw"
             >
-              <div class="history-month-header">
-                <span class="history-month-label">{{ monthLabel(group.month) }}</span>
-                <span v-if="group.month === currentMonth" class="badge-current">Bulan Ini</span>
-                <span v-if="group.winners[0]?.batch === 0" class="badge-history">Historis</span>
-              </div>
-
-              <div class="history-winners-row">
-                <div
-                  v-for="(w, i) in group.winners"
-                  :key="w.id"
-                  class="history-winner-chip"
-                >
-                  <span class="chip-rank">{{ i === 0 ? '🥇' : '🥈' }}</span>
-                  <span class="chip-name">{{ w.customer_name }}</span>
-                  <span v-if="w.invoice_updated && w.discount_amount > 0" class="chip-discount">
-                    −{{ formatRupiah(w.discount_amount) }}
-                  </span>
-                  <span v-else class="chip-discount">
-                    −{{ w.discount_percent ?? 50 }}%
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div v-if="historyGrouped.length === 0" class="empty-state">
-              <div class="empty-box">
-                <span class="empty-icon">📋</span>
-                <p>Belum ada riwayat pemenang</p>
-              </div>
-            </div>
+              <PhDiceFive size="18" weight="bold" />
+              {{ isDrawing ? 'Mengundi…' : 'Jalankan undian sekarang' }}
+            </button>
+            <span class="hero__meta">{{ eligibleQueue.length }} pelanggan ikut diundi · diskon {{ settings?.discount_percent ?? 50 }}% dari tagihan bulan ini</span>
           </div>
-        </div>
+        </section>
 
-      </div>
+        <!-- Batch & pengaturan -->
+        <div class="side">
+          <section class="card">
+            <h3 class="card__title">Batch #{{ currentBatch }}</h3>
+            <div class="batch">
+              <span class="batch__big num">{{ wonInBatch }}</span>
+              <span class="batch__of num">/ {{ batchTotal }} sudah menang</span>
+            </div>
+            <span class="bar" aria-hidden="true"><span :style="{ width: batchPct + '%' }"></span></span>
+            <p class="muted">{{ eligibleQueue.length }} pelanggan masih di daftar tunggu. Batch baru dimulai setelah semua pelanggan yang memenuhi syarat pernah menang.</p>
+          </section>
 
-      <!-- ═══════════════════════════════════════════════════
-           PENGATURAN DISKON
-      ════════════════════════════════════════════════════ -->
-      <div class="card settings-card">
-        <h4 class="card-inner-title">⚙️ Pengaturan Promo</h4>
-        <div class="settings-grid">
-          <div class="setting-item">
-            <label class="input-label">Persentase Diskon per Pemenang (%)</label>
-            <div class="setting-input-row">
-              <input
-                type="number"
-                class="main-input setting-input"
-                :value="settings?.discount_percent"
-                @change="handleUpdateDiscount($event.target.value)"
-                placeholder="50"
-                min="1"
-                max="100"
-              />
-              <span class="setting-hint">Dihitung dari tagihan bulan berjalan pemenang</span>
-            </div>
-          </div>
-          <div class="setting-item">
-            <label class="input-label">Status Auto-Draw</label>
-            <div class="setting-toggle-area" @click="handleToggleAutoDraw">
-              <div :class="['switch lg', settings?.auto_draw_enabled ? 'on' : 'off']">
-                <div class="switch-thumb"></div>
-              </div>
-              <div>
-                <p class="toggle-status-text">
-                  {{ settings?.auto_draw_enabled ? 'Aktif' : 'Nonaktif' }}
-                </p>
-                <p class="text-muted text-sm">
-                  {{ settings?.auto_draw_enabled
-                    ? 'Undian berjalan otomatis tiap kali admin login di bulan baru'
-                    : 'Admin harus memicu undian secara manual' }}
-                </p>
-              </div>
-            </div>
-          </div>
+          <section class="card">
+            <h3 class="card__title">Pengaturan</h3>
+            <form class="set" @submit.prevent="handleSaveDiscount">
+              <label class="set__row">
+                <span>Diskon per pemenang</span>
+                <span class="set__pct">
+                  <input v-model="discountInput" type="number" min="1" max="100" class="set__input num" aria-label="Diskon per pemenang (persen)" />
+                  <b>%</b>
+                </span>
+              </label>
+              <p v-if="discountInvalid" class="set__err">Isi angka 1–100.</p>
+              <button
+                v-if="Number(discountInput) !== Number(settings?.discount_percent ?? 50)"
+                type="submit"
+                class="btn-primary"
+                :disabled="discountInvalid || isSavingSettings"
+              >{{ isSavingSettings ? 'Menyimpan…' : 'Simpan diskon' }}</button>
+            </form>
+            <button type="button" class="set__toggle" role="switch" :aria-checked="!!settings?.auto_draw_enabled" @click="handleToggleAutoDraw">
+              <span>
+                <b>Undi otomatis</b>
+                <small>Berjalan sekali di awal bulan saat Dashboard dibuka</small>
+              </span>
+              <span class="switch" :class="{ on: settings?.auto_draw_enabled }"><span></span></span>
+            </button>
+            <p class="set__hint"><PhInfo size="13" weight="bold" /> Syarat ikut: aktif, bergabung ≥ 4 bulan, tanpa tunggakan bulan lalu.</p>
+          </section>
         </div>
       </div>
 
+      <div class="pm-bottom">
+        <!-- Riwayat -->
+        <section class="card card--flush">
+          <div class="tbl-head">
+            <div>
+              <h3 class="card__title">Riwayat pemenang</h3>
+              <p class="muted">{{ totalWinnersReal }} pemenang undian · total diskon {{ formatRupiah(totalDiscountGiven) }}</p>
+            </div>
+            <button type="button" class="btn-outline" :disabled="!allWinners.length" @click="exportHistory">
+              <PhDownloadSimple size="16" weight="bold" /> Unduh Excel
+            </button>
+          </div>
+          <div class="tbl-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th scope="col">Bulan</th>
+                  <th scope="col">Pemenang</th>
+                  <th scope="col">Batch</th>
+                  <th scope="col" class="t-right">Nilai diskon</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="g in historyGrouped" :key="g.month" :class="{ 'is-current': g.month === currentMonth }">
+                  <td class="nowrap"><b>{{ monthLabel(g.month) }}</b></td>
+                  <td>{{ g.winners.map(w => w.customer_name).join(', ') }}</td>
+                  <td><span class="tag" :class="{ 'tag--muted': g.seeded }">{{ g.seeded ? 'Historis' : `Batch ${g.batch}` }}</span></td>
+                  <td class="t-right num">{{ g.total > 0 ? formatRupiah(g.total) : `${g.winners[0]?.discount_percent ?? 50}%` }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-if="!historyGrouped.length" class="state muted">Belum ada riwayat pemenang.</p>
+          </div>
+        </section>
+
+        <!-- Daftar tunggu -->
+        <section class="card card--flush">
+          <div class="tbl-head">
+            <div>
+              <h3 class="card__title">Daftar tunggu <span class="count num">{{ eligibleQueue.length }}</span></h3>
+              <p class="muted">Belum menang di batch ini</p>
+            </div>
+          </div>
+          <label class="search">
+            <PhMagnifyingGlass size="16" />
+            <input v-model="queueSearch" placeholder="Cari pelanggan…" aria-label="Cari di daftar tunggu" />
+          </label>
+          <ul class="queue">
+            <li v-for="c in filteredQueue" :key="c.id">
+              <span class="queue__avatar">{{ initials(c.name) }}</span>
+              <span class="queue__info">
+                <span class="queue__name">{{ c.name }}</span>
+                <span class="muted">{{ c.product_name || 'Custom' }} · {{ formatJoinDate(c.join_date) }}</span>
+              </span>
+            </li>
+          </ul>
+          <p v-if="!filteredQueue.length" class="state muted">
+            {{ eligibleQueue.length ? 'Tidak ada yang cocok.' : 'Semua pelanggan sudah menang di batch ini — batch baru dimulai di undian berikutnya.' }}
+          </p>
+        </section>
+      </div>
     </template>
   </div>
 </template>
 
 <style scoped>
-.promo-page { padding: 0; }
+.num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--color-text-secondary); font-size: 13px; margin: 0; }
+.t-right { text-align: right !important; }
+.nowrap { white-space: nowrap; }
+.pm { display: flex; flex-direction: column; gap: 16px; max-width: 1240px; }
 
-/* ── Loading ── */
-.loading-card {
-  display: flex; flex-direction: column; align-items: center;
-  padding: 80px; gap: 16px; color: var(--color-text-secondary);
+.err { margin: 0; font-size: 13px; color: var(--color-red); background: var(--color-red-tint); padding: 10px 14px; border-radius: 10px; }
+
+.pm-top { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); gap: 16px; align-items: start; }
+.pm-bottom { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); gap: 16px; align-items: start; }
+
+/* Hero */
+.hero {
+  display: flex; flex-direction: column; gap: 18px; padding: 24px;
+  border-radius: var(--radius-card-lg); background: var(--color-dark-surface); color: #FFFFFF;
 }
-.spinner {
-  width: 36px; height: 36px; border: 4px solid var(--color-card-border);
-  border-top-color: var(--color-green); border-radius: 50%;
-  animation: spin 1s linear infinite;
+.hero__head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.hero__eyebrow { font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--color-dark-surface-text); }
+.hero__title { font-size: 22px; font-weight: 800; margin: 4px 0 0; }
+.hero__status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; padding: 5px 10px; border-radius: var(--radius-pill); white-space: nowrap; }
+.hero__status.is-done { background: rgba(16,185,129,.18); color: #6EE7B7; }
+.hero__status.is-wait { background: rgba(251,146,60,.18); color: #FDBA74; }
+
+.winners { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.winner { display: flex; align-items: center; gap: 12px; padding: 14px; border-radius: 14px; background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.08); flex-wrap: wrap; }
+.winner__avatar { width: 44px; height: 44px; border-radius: 12px; background: #FBBF24; color: #422006; font-weight: 800; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.winner__info { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.winner__rank { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; color: #FCD34D; }
+.winner__name { font-size: 16px; font-weight: 800; }
+.winner__disc { font-size: 12px; color: var(--color-dark-surface-text); }
+.winner__state { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: var(--radius-pill); }
+.winner__state.is-ok { background: rgba(16,185,129,.18); color: #6EE7B7; }
+.winner__state.is-wait { background: rgba(251,146,60,.18); color: #FDBA74; }
+.hero__note, .hero__empty p { margin: 0; font-size: 13px; color: var(--color-dark-surface-text); }
+.hero__actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.hero__meta { font-size: 12px; color: var(--color-dark-surface-text); }
+.btn-light { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px; border-radius: 12px; background: #FFFFFF; color: var(--color-dark-surface); font-size: 14px; font-weight: 800; }
+.btn-light:disabled { opacity: .5; cursor: not-allowed; }
+
+/* Cards */
+.side { display: flex; flex-direction: column; gap: 16px; }
+.card { display: flex; flex-direction: column; gap: 12px; padding: 18px 20px; border-radius: var(--radius-card-lg); background: var(--color-card-bg); border: 1px solid var(--color-card-border); min-width: 0; }
+.card--flush { padding: 0; gap: 0; overflow: hidden; }
+.card__title { font-size: 15px; font-weight: 700; margin: 0; color: var(--color-text-primary); display: flex; align-items: center; gap: 8px; }
+.count { font-size: 12px; font-weight: 700; background: var(--color-green-tint); color: var(--color-green-hover); padding: 2px 8px; border-radius: var(--radius-pill); }
+
+.batch { display: flex; align-items: baseline; gap: 6px; }
+.batch__big { font-size: 30px; font-weight: 800; color: var(--color-text-primary); }
+.batch__of { font-size: 14px; color: var(--color-text-secondary); }
+.bar { display: block; height: 8px; border-radius: 99px; background: var(--color-chip-bg); overflow: hidden; }
+.bar span { display: block; height: 100%; border-radius: 99px; background: var(--color-green); }
+
+.set { display: flex; flex-direction: column; gap: 8px; }
+.set__row { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 14px; color: var(--color-text-primary); }
+.set__pct { display: flex; align-items: center; gap: 6px; }
+.set__input { width: 72px; height: 40px; padding: 0 10px; border-radius: 10px; border: 1px solid var(--color-card-border); text-align: right; font-family: inherit; font-size: 15px; font-weight: 700; }
+.set__input:focus { outline: 0; border-color: var(--color-green); box-shadow: 0 0 0 3px var(--color-green-tint); }
+.set__err { margin: 0; font-size: 12px; color: var(--color-red); }
+.set__toggle {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px; width: 100%;
+  padding: 12px 0 0; border-radius: 0; border-top: 1px solid var(--color-divider); background: none; text-align: left; font-weight: 400; color: inherit;
 }
+.set__toggle span:first-child { display: flex; flex-direction: column; font-size: 14px; color: var(--color-text-primary); }
+.set__toggle small { font-size: 12px; color: var(--color-text-secondary); }
+.switch { width: 44px; height: 26px; border-radius: 99px; background: #D1D5DB; position: relative; flex-shrink: 0; transition: background .2s; }
+.switch span { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #FFFFFF; box-shadow: 0 1px 3px rgba(0,0,0,.2); transition: transform .2s; }
+.switch.on { background: var(--color-green); }
+.switch.on span { transform: translateX(18px); }
+.set__hint { display: flex; gap: 6px; align-items: flex-start; margin: 0; font-size: 12px; color: var(--color-text-secondary); }
+.set__hint svg { flex-shrink: 0; margin-top: 1px; }
+
+.btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 16px; border-radius: 10px; background: var(--color-green); border: 1px solid var(--color-green); color: #FFFFFF; font-size: 13px; font-weight: 700; }
+.btn-primary:disabled { opacity: .5; cursor: not-allowed; }
+.btn-outline { display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--color-card-border); background: var(--color-card-bg); color: var(--color-text-primary); font-size: 13px; font-weight: 700; }
+.btn-outline:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Tabel & daftar */
+.tbl-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 18px 12px; flex-wrap: wrap; }
+.tbl-wrap { overflow-x: auto; border-top: 1px solid var(--color-card-border); }
+.tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
+.tbl th { text-align: left; font-size: 12px; font-weight: 600; color: var(--color-text-secondary); background: #FAFAFB; padding: 10px 16px; border-bottom: 1px solid var(--color-card-border); white-space: nowrap; }
+.tbl td { padding: 11px 16px; border-bottom: 1px solid var(--color-divider); vertical-align: top; }
+.tbl tbody tr:last-child td { border-bottom: 0; }
+.tbl tr.is-current { background: var(--color-green-tint); }
+.tag { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: var(--radius-pill); background: var(--color-green-tint); color: var(--color-green-hover); white-space: nowrap; }
+.tag--muted { background: var(--color-chip-bg); color: var(--color-chip-text); }
+
+.search { display: flex; align-items: center; gap: 8px; margin: 0 18px 10px; height: 38px; padding: 0 12px; border-radius: 10px; background: var(--color-surface); color: var(--color-text-secondary); }
+.search input { flex: 1; min-width: 0; width: auto; border: 0; outline: 0; padding: 0; background: transparent; font-family: inherit; font-size: 13px; color: var(--color-text-primary); }
+.queue { list-style: none; margin: 0; padding: 0; max-height: 420px; overflow-y: auto; border-top: 1px solid var(--color-card-border); }
+.queue li { display: flex; align-items: center; gap: 10px; padding: 9px 18px; border-bottom: 1px solid var(--color-divider); }
+.queue__avatar { width: 32px; height: 32px; border-radius: 9px; background: var(--color-chip-bg); color: var(--color-text-tertiary); font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+.queue__info { display: flex; flex-direction: column; min-width: 0; }
+.queue__name { font-size: 14px; font-weight: 600; color: var(--color-text-primary); }
+
+.state { padding: 32px 16px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; color: var(--color-text-secondary); font-size: 13px; }
+.state--err { color: var(--color-red); }
+.spinner { width: 28px; height: 28px; border-radius: 50%; border: 3px solid var(--color-card-border); border-top-color: var(--color-green); animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* ── Page Header ── */
-.promo-header {
-  display: flex; align-items: flex-start;
-  justify-content: space-between; flex-wrap: wrap;
-  gap: 16px; margin-bottom: 24px;
-}
-
-.section-title    { font-size: 24px; font-weight: 800; color: var(--color-text-primary); }
-.section-subtitle { font-size: 14px; color: var(--color-text-secondary); margin-top: 4px; }
-
-.header-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-
-/* Auto-Draw Toggle Row */
-.toggle-row {
-  display: flex; align-items: center; gap: 10px; cursor: pointer;
-  background: white; border: 1px solid var(--color-card-border);
-  padding: 8px 16px; border-radius: var(--radius-pill);
-  transition: border-color 0.15s;
-}
-.toggle-row:hover { border-color: var(--color-green); }
-.toggle-label { font-size: 13px; font-weight: 600; color: var(--color-text-primary); white-space: nowrap; }
-
-/* Switch toggle */
-.switch {
-  width: 40px; height: 22px; border-radius: var(--radius-pill);
-  position: relative; cursor: pointer; transition: background 0.2s;
-  flex-shrink: 0;
-}
-.switch.on  { background: var(--color-green); }
-.switch.off { background: #CBD5E1; }
-.switch.lg  { width: 52px; height: 28px; }
-
-.switch-thumb {
-  position: absolute; top: 3px; width: 16px; height: 16px;
-  background: white; border-radius: 50%; transition: left 0.2s;
-  box-shadow: 0 1px 3px rgba(0,0,0,0.15);
-}
-.switch.on  .switch-thumb { left: 20px; }
-.switch.off .switch-thumb { left: 3px; }
-.switch.lg .switch-thumb  { width: 22px; height: 22px; top: 3px; }
-.switch.lg.on  .switch-thumb { left: 27px; }
-.switch.lg.off .switch-thumb { left: 3px; }
-
-/* Draw buttons */
-.btn-draw {
-  display: flex; align-items: center; gap: 8px;
-  padding: 9px 20px; background: var(--color-green); color: white;
-  border-radius: var(--radius-pill); font-size: 14px; font-weight: 700;
-  border: none; cursor: pointer; transition: background 0.15s;
-  white-space: nowrap;
-}
-.btn-draw:hover:not(:disabled) { background: var(--color-green-hover); }
-.btn-draw:disabled { opacity: 0.7; cursor: not-allowed; }
-
-.badge-done {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 8px 16px; background: var(--color-green-tint); color: var(--color-green);
-  border: 1px solid var(--color-green-tint-border); border-radius: var(--radius-pill);
-  font-size: 13px; font-weight: 700;
-}
-
-/* ── Stat Row ── */
-.stat-row {
-  display: grid; grid-template-columns: repeat(4, 1fr);
-  gap: 16px; margin-bottom: 24px;
-}
-.stat-mini { padding: 18px 20px; }
-.stat-mini-label { font-size: 12px; color: var(--color-text-secondary); font-weight: 500; }
-.stat-mini-value { font-size: 22px; font-weight: 800; color: var(--color-text-primary); margin-top: 4px; }
-.stat-mini-value.green { color: var(--color-green); }
-
-/* ── Section Label ── */
-.section-label { font-size: 16px; font-weight: 700; color: var(--color-text-primary); margin-bottom: 16px; }
-.mt-0 { margin-top: 0; }
-
-/* ── Winner Cards ── */
-.winners-grid {
-  display: grid; grid-template-columns: repeat(2, 1fr);
-  gap: 20px; margin-bottom: 24px;
-}
-
-.winner-card {
-  border-radius: 20px; padding: 32px 28px;
-  display: flex; flex-direction: column; align-items: center;
-  text-align: center; gap: 8px; position: relative; overflow: hidden;
-}
-
-.winner-gold {
-  background: linear-gradient(135deg, var(--color-green) 0%, var(--color-green-hover) 100%);
-  box-shadow: 0 8px 30px rgba(5, 150, 105, 0.30);
-}
-.winner-silver {
-  background: linear-gradient(135deg, #1e293b 0%, #334155 100%);
-  box-shadow: 0 8px 30px rgba(30, 41, 59, 0.25);
-}
-
-.winner-trophy { font-size: 48px; line-height: 1; margin-bottom: 4px; }
-
-.winner-rank {
-  font-size: 11px; font-weight: 700; text-transform: uppercase;
-  letter-spacing: 1px; color: rgba(255,255,255,0.7);
-}
-
-.winner-name {
-  font-size: 28px; font-weight: 900; color: white;
-  margin: 4px 0; line-height: 1.2;
-}
-
-.winner-discount {
-  display: flex; flex-direction: column; align-items: center;
-  background: rgba(255,255,255,0.15); border-radius: 12px;
-  padding: 10px 20px; margin-top: 4px; width: 100%;
-}
-.discount-label  { font-size: 11px; color: rgba(255,255,255,0.7); font-weight: 600; }
-.discount-value  { font-size: 24px; font-weight: 800; color: white; }
-.discount-actual { font-size: 13px; color: rgba(255,255,255,0.75); font-weight: 600; margin-top: 2px; }
-
-.winner-badges { margin-top: 4px; }
-.winner-badge {
-  display: inline-block; padding: 4px 12px; border-radius: var(--radius-pill);
-  font-size: 11px; font-weight: 700;
-}
-.winner-badge.applied { background: rgba(255,255,255,0.25); color: white; }
-.winner-badge.pending { background: rgba(255,255,255,0.1); color: rgba(255,255,255,0.7); }
-
-.winner-empty {
-  background: var(--color-surface); border: 2px dashed var(--color-card-border);
-  box-shadow: none; justify-content: center;
-}
-.winner-empty .winner-trophy { font-size: 40px; }
-.winner-empty-text { font-size: 14px; color: var(--color-text-secondary); max-width: 200px; }
-
-/* ── No Draw Card ── */
-.no-draw-card {
-  display: flex; flex-direction: column; align-items: center;
-  padding: 60px 40px; gap: 12px; text-align: center;
-  margin-bottom: 24px;
-}
-.no-draw-icon  { font-size: 56px; }
-.no-draw-title { font-size: 20px; font-weight: 800; color: var(--color-text-primary); }
-.no-draw-sub   { font-size: 14px; color: var(--color-text-secondary); max-width: 400px; }
-
-.btn-draw-lg {
-  display: inline-flex; align-items: center; gap: 10px; margin-top: 8px;
-  padding: 12px 28px; background: var(--color-green); color: white;
-  border-radius: var(--radius-pill); font-size: 15px; font-weight: 700;
-  border: none; cursor: pointer; transition: background 0.15s;
-}
-.btn-draw-lg:hover:not(:disabled) { background: var(--color-green-hover); }
-.btn-draw-lg:disabled { opacity: 0.7; cursor: not-allowed; }
-
-/* ── Main Grid ── */
-.main-grid {
-  display: grid; grid-template-columns: 1fr 1fr;
-  gap: 20px; margin-bottom: 24px;
-}
-
-/* ── Shared Table/Card Styles ── */
-.card-header-table {
-  padding: 20px 24px;
-  display: flex; justify-content: space-between; align-items: flex-start;
-  border-bottom: 1px solid var(--color-card-border); gap: 12px;
-}
-.card-inner-title    { font-size: 15px; font-weight: 700; color: var(--color-text-primary); }
-.card-inner-subtitle { font-size: 13px; color: var(--color-text-secondary); margin-top: 2px; }
-
-.count-badge {
-  background: var(--color-chip-bg); color: var(--color-text-tertiary); padding: 4px 12px;
-  border-radius: var(--radius-pill); font-size: 12px; font-weight: 700; white-space: nowrap;
-}
-
-.queue-list { padding: 4px 8px; }
-.queue-row {
-  display: flex;
-  justify-content: space-between;
-  padding: 11px 16px;
-  border-bottom: 1px solid var(--color-divider);
-  font-size: 13px;
-}
-.queue-row:last-child { border-bottom: none; }
-.queue-row__name { font-weight: 600; color: var(--color-text-primary); }
-.queue-row__meta { color: var(--color-text-secondary); }
-
-.text-muted { color: var(--color-text-secondary); }
-.text-sm    { font-size: 12px; }
-
-/* ── History Panel ── */
-.history-scroll { max-height: 400px; overflow-y: auto; }
-
-.history-group { padding: 16px 24px; border-bottom: 1px solid var(--color-card-border); }
-.history-group:last-child { border-bottom: none; }
-
-.history-month-header {
-  display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
-}
-.history-month-label { font-size: 13px; font-weight: 700; color: var(--color-text-primary); }
-
-.badge-current {
-  background: var(--color-green-tint); color: var(--color-green);
-  padding: 2px 8px; border-radius: var(--radius-pill); font-size: 10px; font-weight: 700;
-}
-.badge-history {
-  background: var(--color-chip-bg); color: var(--color-chip-text);
-  padding: 2px 8px; border-radius: var(--radius-pill); font-size: 10px; font-weight: 700;
-}
-
-.history-winners-row { display: flex; gap: 10px; flex-wrap: wrap; }
-
-.history-winner-chip {
-  display: flex; align-items: center; gap: 6px;
-  background: var(--color-surface); border: 1px solid var(--color-card-border);
-  border-radius: var(--radius-pill); padding: 6px 14px;
-}
-.chip-rank     { font-size: 14px; }
-.chip-name     { font-size: 13px; font-weight: 600; color: var(--color-text-primary); }
-.chip-discount { font-size: 11px; color: var(--color-green); font-weight: 700; }
-
-/* ── Empty State ── */
-.empty-state { padding: 48px 20px !important; text-align: center; }
-.empty-box   { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-.empty-icon  { font-size: 40px; }
-
-/* ── Settings Card ── */
-.settings-card { padding: 24px; }
-.settings-grid {
-  display: grid; grid-template-columns: 1fr 1fr;
-  gap: 24px; margin-top: 16px;
-}
-.setting-item { display: flex; flex-direction: column; gap: 8px; }
-
-.setting-input-row { display: flex; align-items: center; gap: 12px; }
-.setting-input { width: 160px !important; font-weight: 700; }
-.setting-hint  { font-size: 12px; color: var(--color-text-secondary); }
-
-.setting-toggle-area {
-  display: flex; align-items: center; gap: 14px; cursor: pointer;
-  padding: 12px 16px; background: var(--color-surface); border-radius: 12px;
-  border: 1px solid var(--color-card-border); transition: border-color 0.15s;
-}
-.setting-toggle-area:hover { border-color: var(--color-green); }
-.toggle-status-text { font-size: 14px; font-weight: 700; color: var(--color-text-primary); }
-
-/* ── Loading button state ── */
-.btn-loading { opacity: 0.8; cursor: not-allowed !important; }
-.loader-flex { display: flex; align-items: center; gap: 8px; }
-.mini-spinner {
-  width: 16px; height: 16px;
-  border: 2px solid rgba(5,150,105,0.3); border-top-color: var(--color-green);
-  border-radius: 50%; animation: spin 0.8s linear infinite; flex-shrink: 0;
-}
-.mini-spinner.white {
-  border: 2px solid rgba(255,255,255,0.3); border-top-color: #fff;
-}
-
-.no-padding { padding: 0; }
-
-/* ── Responsive ── */
 @media (max-width: 1024px) {
-  .stat-row   { grid-template-columns: repeat(2, 1fr); }
-  .main-grid  { grid-template-columns: 1fr; }
-  .settings-grid { grid-template-columns: 1fr; }
+  .pm-top, .pm-bottom { grid-template-columns: minmax(0, 1fr); }
 }
-
-@media (max-width: 768px) {
-  .promo-header  { flex-direction: column; }
-  .header-controls { flex-direction: column; align-items: flex-start; }
-  .winners-grid  { grid-template-columns: 1fr; }
-  .winner-name   { font-size: 22px; }
-  .btn-draw-lg   { width: 100%; justify-content: center; }
-}
-
-@media (max-width: 480px) {
-  .stat-row { grid-template-columns: repeat(2, 1fr); }
+@media (max-width: 600px) {
+  .hero { padding: 18px; }
+  .hero__head { flex-direction: column; }
+  .hero__title { font-size: 19px; }
+  .btn-light { width: 100%; justify-content: center; }
+  /* Riwayat jadi baris ringkas: bulan + nilai, pemenang di bawahnya */
+  .tbl thead { display: none; }
+  .tbl tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 10px 16px; border-bottom: 1px solid var(--color-divider); }
+  .tbl td { padding: 0; border: 0; }
+  .tbl td:nth-child(1) { order: 1; }
+  .tbl td:nth-child(4) { order: 2; font-weight: 700; }
+  .tbl td:nth-child(2) { order: 3; grid-column: 1 / -1; font-size: 13px; color: var(--color-text-tertiary); margin-top: 2px; }
+  .tbl td:nth-child(3) { order: 4; grid-column: 1 / -1; margin-top: 6px; }
 }
 </style>

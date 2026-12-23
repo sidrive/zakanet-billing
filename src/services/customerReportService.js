@@ -14,8 +14,10 @@ import { db } from "../firebase"
 import {
   summarizeCustomers,
   buildPaymentHistory,
-  aggregateHistory
+  aggregateHistory,
+  summarizeBillingStatus
 } from "@/utils/customerReport"
+import { currentMonth } from "@/utils/date"
 
 const customerRef = collection(db, "customers")
 const invoiceRef = collection(db, "invoices")
@@ -41,4 +43,18 @@ export async function getCustomerPaymentHistory(customerId) {
   const rows = buildPaymentHistory(snap.docs.map(d => ({ id: d.id, ...d.data() })))
 
   return { rows, totals: aggregateHistory(rows) }
+}
+
+// Status tagihan semua pelanggan: total tunggakan + status bulan berjalan.
+// Hanya membaca invoice terbuka & invoice bulan ini (bukan seluruh riwayat).
+export async function getBillingStatusMap() {
+  const [openSnap, monthSnap] = await Promise.all([
+    getDocs(query(invoiceRef, where("status", "in", ["unpaid", "partial"]))),
+    getDocs(query(invoiceRef, where("month", "==", currentMonth())))
+  ])
+
+  return summarizeBillingStatus(
+    openSnap.docs.map(d => d.data()),
+    monthSnap.docs.map(d => d.data())
+  )
 }
