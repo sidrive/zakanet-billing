@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from "vue"
+import { useRoute } from "vue-router"
 import { PhMagnifyingGlass, PhX, PhWallet, PhCheckCircle, PhArrowLeft, PhInfo } from "@phosphor-icons/vue"
 import { getCustomers } from "../services/customerService"
 import { getOpenInvoices, createPayment, ensureInvoiceThisMonth, applyAutoSubscribe } from "../services/paymentService"
@@ -29,7 +30,13 @@ async function loadCustomers() {
     customersLoading.value = false
   }
 }
-loadCustomers()
+// Dibuka dari halaman lain dengan ?customer=<id> → langsung pilih pelanggan itu.
+const route = useRoute()
+loadCustomers().then(() => {
+  const id = route.query.customer
+  const c = id && customers.value.find(x => x.id === id)
+  if (c) selectCustomer(c)
+})
 
 const LIST_LIMIT = 50
 
