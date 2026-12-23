@@ -217,3 +217,32 @@ export function aggregateHistory(history = []) {
 
   return totals
 }
+
+// Status tagihan ringkas per pelanggan untuk halaman Data Pelanggan.
+// openInvoices   : invoice berstatus unpaid/partial (semua bulan)
+// monthInvoices  : invoice bulan berjalan (semua status)
+// Return Map customer_id → { debt, openCount, currentStatus }
+// currentStatus null = invoice bulan ini belum terbit.
+export function summarizeBillingStatus(openInvoices = [], monthInvoices = []) {
+  const map = new Map()
+  const get = (id) => {
+    if (!map.has(id)) map.set(id, { debt: 0, openCount: 0, currentStatus: null })
+    return map.get(id)
+  }
+
+  for (const inv of openInvoices) {
+    if (!inv?.customer_id) continue
+    const outstanding = Math.max(0, (Number(inv.amount) || 0) - (Number(inv.paid_amount) || 0))
+    if (outstanding <= 0) continue
+    const s = get(inv.customer_id)
+    s.debt += outstanding
+    s.openCount += 1
+  }
+
+  for (const inv of monthInvoices) {
+    if (!inv?.customer_id) continue
+    get(inv.customer_id).currentStatus = inv.status || "unpaid"
+  }
+
+  return map
+}
